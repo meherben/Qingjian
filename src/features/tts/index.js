@@ -45,6 +45,7 @@ export const ttsFeature = {
     let provider = null;
     let running = false;
     let paused = false;
+    let runId = 0;
     /** @type {any} */
     let currentHandle = null;
 
@@ -87,7 +88,11 @@ export const ttsFeature = {
       if (!bar) return;
       bar.classList.toggle('playing', running && !paused);
       const toggle = bar.querySelector('[data-act="toggle"]');
-      if (toggle) toggle.title = !running ? '开始朗读' : (paused ? '继续' : '暂停');
+      if (toggle) {
+        const label = !running ? '开始朗读' : (paused ? '继续朗读' : '暂停朗读');
+        toggle.setAttribute('aria-label', label);
+        toggle.title = label + '（空格）';
+      }
       for (const act of ['prev', 'next', 'back', 'fwd', 'stop']) {
         const b = bar.querySelector('[data-act="' + act + '"]');
         if (b instanceof HTMLButtonElement) b.disabled = !running;
@@ -273,6 +278,7 @@ export const ttsFeature = {
 
     // ── 播放循环 ────────────────────────────────────────
     const stop = (message) => {
+      runId++;
       running = false;
       paused = false;
       pendingSeek = null;
@@ -306,22 +312,25 @@ export const ttsFeature = {
      * 不因为一个坏句子让整段朗读停摆。
      * @param {any} item
      * @param {any} cv
+     * @param {number} id
      * @returns {Promise<true|false|'fatal'>} fatal 表示语音服务整体不可用
      */
-    const speakItem = async (item, cv) => {
+    const speakItem = async (item, cv, id) => {
       for (let attempt = 0; attempt < 2; attempt++) {
-        if (!running) return false;
+        if (id !== runId) return false;
 
         let p;
         try {
           p = await ensureProvider();
         } catch (err) {
+          if (id !== runId) return false;
           const msg = String((err && err.message) || err || '未知错误');
           setStatus('Edge 朗读服务不可用');
           ctx.ui.toast('Edge 朗读服务不可用：' + msg.slice(0, 60));
           return 'fatal';
         }
 
+        if (id !== runId) return false;
         const opts = { voice: voiceFor(), rate: ctx.settings.get().ttsRate || 0 };
         // 预取下一句，消掉句间停顿
         if (queue[cursor + 1]) p.warm(queue[cursor + 1].text, opts);
@@ -335,11 +344,18 @@ export const ttsFeature = {
               if (range) ctx.highlights.set(CHANNELS.WORD, [range]);
             },
           });
+          if (id !== runId || pendingSeek !== null) {
+            handle.cancel();
+            return false;
+          }
           currentHandle = handle;
+          if (!paused) handle.resume();
           await handle.done;
+          if (id !== runId) return false;
           currentHandle = null;
           return true;
         } catch (err) {
+          if (id !== runId) return false;
           currentHandle = null;
           console.warn('[reader] 朗读中断', err);
         }
@@ -348,24 +364,27 @@ export const ttsFeature = {
       return false;
     };
 
-    /** @param {number} from */
-    const playFrom = async (from) => {
+    /**
+     * @param {number} from
+     * @param {number} id
+     */
+    const playFrom = async (from, id) => {
       cursor = from;
       // 目录据此展开当前章的分支；只在实际开始念某一章时发
       ctx.events.emit('tts:chapter', chapterIndex);
-      while (running && cursor < queue.length) {
+      while (id === runId && cursor < queue.length) {
         const item = queue[cursor];
         const cv = await ctx.view.ensureChapter(chapterIndex);
+        if (id !== runId) return;
         if (!cv) { stop('章节不可用'); return; }
-        if (!running) return;
 
         highlightSentence(cv, item);
-        setStatus(`第 ${chapterIndex + 1} 章 · ${cursor + 1}/${queue.length} 句`);
+        if (!paused) setStatus(`第 ${chapterIndex + 1} 章 · ${cursor + 1}/${queue.length} 句`);
         queueSave();
 
-        const result = await speakItem(item, cv);
+        const result = await speakItem(item, cv, id);
+        if (id !== runId) return;
         if (result === 'fatal') { stop('Edge 朗读服务不可用'); return; }
-        if (!running) return;
 
         if (pendingSeek !== null) {
           cursor = pendingSeek;
@@ -375,7 +394,7 @@ export const ttsFeature = {
         }
       }
 
-      if (!running) return;
+      if (id !== runId) return;
 
       // 本章读完，自动进入下一章
       if (chapterIndex < ctx.view.count - 1) {
@@ -383,9 +402,10 @@ export const ttsFeature = {
         selfScrollAt = Date.now();
         ctx.view.scrollToIndex(chapterIndex);
         const cv = await ctx.view.ensureChapter(chapterIndex);
+        if (id !== runId) return;
         if (!cv) { stop('章节不可用'); return; }
         queue = buildQueue(cv, { skipNotes: skipNotes() });
-        playFrom(0);
+        await playFrom(0, id);
       } else {
         // 先把队列清空，这样 stop 里的"停止时保存断点"就不会把
         // 刚读完的位置又写回去，和后面的 clearTtsPos 抢执行顺序
@@ -442,12 +462,18 @@ export const ttsFeature = {
       // 缓存只消费一次：用过之后连按播放应该回到"从视口开始"
       if (hit && hit.cached) lastRange = null;
 
+      const id = ++runId;
+      chapterIndex = hit ? hit.chapterIndex : ctx.view.currentIndex();
+      queue = [];
+      running = true;
+      paused = false;
+      pendingSeek = null;
+      setStatus('准备中…');
       try {
-        const targetChapter = hit ? hit.chapterIndex : ctx.view.currentIndex();
-        const cv = await ctx.view.ensureChapter(targetChapter);
+        const cv = await ctx.view.ensureChapter(chapterIndex);
+        if (id !== runId) return;
         if (!cv) throw new Error('当前章节尚未就绪');
 
-        chapterIndex = targetChapter;
         queue = buildQueue(cv, { skipNotes: skipNotes() });
         if (queue.length === 0) throw new Error('这一章没有可读的正文');
 
@@ -455,15 +481,10 @@ export const ttsFeature = {
           ? indexAtOffset(queue, hit.block, hit.offset)
           : viewportStart(cv, queue);
 
-        running = true;
-        paused = false;
-        pendingSeek = null;
-        setStatus('准备中…');
-        syncBar();
-        playFrom(startAt);
+        await playFrom(startAt, id);
       } catch (err) {
-        running = false;
-        setStatus('无法朗读：' + (err && err.message));
+        if (id !== runId) return;
+        stop('无法朗读：' + (err && err.message));
         ctx.ui.toast('无法朗读：' + (err && err.message));
       }
     };
@@ -473,28 +494,31 @@ export const ttsFeature = {
       if (!savedPos || running) return;
       const target = Math.min(ctx.view.count - 1, Math.max(0, savedPos.chapterIndex));
       showBar();
+      const id = ++runId;
+      chapterIndex = target;
+      queue = [];
+      running = true;
+      paused = false;
+      pendingSeek = null;
+      setStatus('续读中…');
       try {
         if (target !== ctx.view.currentIndex()) {
           selfScrollAt = Date.now();
           await ctx.view.goto(target);
         }
+        if (id !== runId) return;
         const cv = await ctx.view.ensureChapter(target);
+        if (id !== runId) return;
         if (!cv) throw new Error('章节尚未就绪');
 
-        chapterIndex = target;
         queue = buildQueue(cv, { skipNotes: skipNotes() });
         if (queue.length === 0) throw new Error('这一章没有可读的正文');
 
         const idx = findResumeIndex(queue, savedPos);
-        running = true;
-        paused = false;
-        pendingSeek = null;
-        setStatus('续读中…');
-        syncBar();
-        playFrom(Math.max(0, idx));
+        await playFrom(Math.max(0, idx), id);
       } catch (err) {
-        running = false;
-        setStatus('无法续读：' + (err && err.message));
+        if (id !== runId) return;
+        stop('无法续读：' + (err && err.message));
       }
     };
 
@@ -508,6 +532,11 @@ export const ttsFeature = {
       setStatus(paused ? '已暂停' : '朗读中');
       if (paused) flushSave();
       syncBar();
+    };
+
+    const playPause = () => {
+      if (running) togglePause();
+      else start();
     };
 
     // ── 控制条绑定 ──────────────────────────────────────
@@ -550,8 +579,7 @@ export const ttsFeature = {
         if (!target) return;
         switch (target.getAttribute('data-act')) {
           case 'toggle':
-            if (running) togglePause();
-            else start();
+            playPause();
             break;
           case 'stop':
             stop();
@@ -599,7 +627,9 @@ export const ttsFeature = {
       lastRange = { node: range.startContainer, offset: range.startOffset, at: Date.now() };
     });
 
-    // 快捷键 / 外部触发：在播就停，没播就开
+    d.add(ctx.events.on('tts:play-pause', playPause));
+
+    // T 键保留开始 / 停止，与空格的暂停 / 继续分开。
     d.add(ctx.events.on('tts:toggle', () => {
       if (running) stop();
       else start();
@@ -627,10 +657,8 @@ export const ttsFeature = {
     }
 
     d.add(() => {
-      running = false;
+      stop();
       if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
-      if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
-      clearHighlights();
       if (provider) { try { provider.dispose(); } catch { /* noop */ } }
       provider = null;
       hideBar();

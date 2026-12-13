@@ -39,7 +39,7 @@ export const shortcutsFeature = {
         ctx.search?.open();
         return;
       }
-      if (isTyping(ev.target)) return;
+      if (ev.defaultPrevented || ev.isComposing || isTyping(ev.composedPath()[0] || ev.target)) return;
       if (ev.ctrlKey || ev.metaKey) return;
       if (ev.altKey) return;
 
@@ -49,10 +49,15 @@ export const shortcutsFeature = {
       if (blocking && ev.key !== 'Escape') return;
 
       switch (ev.key) {
-        case ' ':
+        case ' ': {
+          // 原生按钮仍由浏览器处理空格，避免同时触发按钮和朗读。
+          const target = ev.composedPath()[0] || ev.target;
+          if (target instanceof Element && target.closest('button, summary, [role="button"]')) return;
           ev.preventDefault();
-          page(ev.shiftKey ? -1 : 1);
+          if (ev.shiftKey) page(-1);
+          else if (!ev.repeat) ctx.events.emit('tts:play-pause');
           break;
+        }
         case 'PageDown':
           ev.preventDefault(); page(1); break;
         case 'PageUp':

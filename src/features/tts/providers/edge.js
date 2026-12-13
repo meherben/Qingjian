@@ -304,6 +304,7 @@ export class EdgeProvider {
   /**
    * @param {string} text
    * @param {{voice:string, rate:number, onWord?:(charIndex:number, word:string)=>void}} opts
+   * @returns 播放句柄，音频准备好后由调用方显式开始播放。
    */
   async speak(text, opts) {
     const { blob, boundaries } = await this.synthesize(text, opts);
@@ -319,6 +320,7 @@ export class EdgeProvider {
     let searchFrom = 0;
     let raf = 0;
     let stopped = false;
+    let playAttempt = 0;
 
     const tick = () => {
       if (stopped) return;
@@ -358,13 +360,27 @@ export class EdgeProvider {
       };
       audio.onended = () => settle();
       audio.onerror = () => settle(new Error('音频播放失败'));
-      audio.play().then(() => { raf = requestAnimationFrame(tick); }).catch((err) => settle(err));
     });
 
     return {
       done,
-      pause: () => audio.pause(),
-      resume: () => audio.play(),
+      pause: () => {
+        playAttempt++;
+        audio.pause();
+        cancelAnimationFrame(raf);
+      },
+      resume: () => {
+        if (stopped) return;
+        const attempt = ++playAttempt;
+        audio.play().then(() => {
+          if (stopped || attempt !== playAttempt) return;
+          cancelAnimationFrame(raf);
+          raf = requestAnimationFrame(tick);
+        }).catch((err) => {
+          // 快速按下暂停时，浏览器会中断尚未完成的 play()，这不是播放失败。
+          if (!stopped && attempt === playAttempt) settle(err);
+        });
+      },
       cancel: () => {
         audio.pause();
         audio.src = '';
