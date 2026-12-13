@@ -1,0 +1,613 @@
+/**
+ * 阅读器启动与装配。
+ *
+ * 这个文件是唯一知道"所有零件怎么拼在一起"的地方。
+ * 各层之间只通过这里的 ctx 对象交互，谁都不 import 谁——
+ * 删掉 features/tts 整个目录，其他代码一行都不用改。
+ */
+
+import * as parser from '../src/platform/parser-client.js';
+import { createChapterSheet, applySettings, DEFAULT_SETTINGS } from '../src/render/theme.js';
+import { Highlighter } from '../src/render/highlights.js';
+import { Virtualizer } from '../src/render/virtualizer.js';
+import { ChapterView } from '../src/render/chapter-view.js';
+import { buildChapter } from '../src/render/sanitize.js';
+import { Registry } from '../src/features/registry.js';
+import { EventBus } from '../src/core/events.js';
+import { resolveAnchor } from '../src/core/anchor.js';
+import { TtsCache } from '../src/features/tts/cache.js';
+import * as db from '../src/platform/db.js';
+import * as capability from '../src/platform/capability.js';
+
+import { tocFeature } from '../src/features/toc.js';
+import { progressFeature } from '../src/features/progress.js';
+import { searchFeature } from '../src/features/search.js';
+import { shortcutsFeature } from '../src/features/shortcuts.js';
+import { settingsFeature } from '../src/features/settings.js';
+import { ttsFeature } from '../src/features/tts/index.js';
+
+const MIME = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp',
+  css: 'text/css', ttf: 'font/ttf', otf: 'font/otf', woff: 'font/woff', woff2: 'font/woff2',
+};
+
+/** @param {string} path */
+function mimeOf(path) {
+  const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+  return MIME[ext] || 'application/octet-stream';
+}
+
+// ── 设置存储 ────────────────────────────────────────────
+const settings = { ...DEFAULT_SETTINGS };
+const settingsListeners = new Set();
+
+const settingsApi = {
+  get: () => settings,
+  /** @param {Partial<typeof DEFAULT_SETTINGS>} patch */
+  set(patch) {
+    Object.assign(settings, patch);
+    applySettings(settings);
+    for (const [k, v] of Object.entries(patch)) {
+      db.saveSetting(k, v).catch(() => { /* 设置写失败不值得打断阅读 */ });
+    }
+    for (const fn of settingsListeners) fn(patch);
+  },
+  /** @param {(patch:any)=>void} fn */
+  subscribe(fn) {
+    settingsListeners.add(fn);
+    return () => settingsListeners.delete(fn);
+  },
+};
+
+// ── 外壳 UI ────────────────────────────────────────────
+const el = {
+  scroller: document.getElementById('scroller'),
+  panel: document.getElementById('panel'),
+  panelTitle: document.querySelector('.panel-title'),
+  panelBody: document.querySelector('.panel-body'),
+  panelClose: document.querySelector('.panel-close'),
+  pin: document.querySelector('#panel .panel-pin'),
+  drawer: document.getElementById('drawer'),
+  drawerTitle: document.querySelector('#drawer .panel-title'),
+  drawerBody: document.querySelector('#drawer .panel-body'),
+  drawerClose: document.querySelector('#drawer .panel-close'),
+  actions: document.getElementById('tb-actions'),
+  bookTitle: document.getElementById('book-title'),
+  toolbar: document.getElementById('toolbar'),
+  progressBar: document.querySelector('#progress-bar > i'),
+  statusText: document.getElementById('status-text'),
+  chapterText: document.getElementById('chapter-text'),
+  progressText: document.getElementById('progress-text'),
+  toast: document.getElementById('toast'),
+  back: document.getElementById('btn-back'),
+};
+
+/** 顶栏按钮图标。功能只提供文字标签，图标在这里按 id 配。 */
+const ICONS = {
+  toc: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 4.2h10M3 8h10M3 11.8h6"/></svg>',
+  search: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7.1" cy="7.1" r="4.1"/><path d="M10.2 10.2l3.2 3.2"/></svg>',
+  settings: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="2.1"/><path d="M8 1.9v1.7M8 12.4v1.7M1.9 8h1.7M12.4 8h1.7M3.7 3.7l1.2 1.2M11.1 11.1l1.2 1.2M12.3 3.7l-1.2 1.2M4.9 11.1l-1.2 1.2"/></svg>',
+  tts: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.6 6.3h2.2L9.3 3.5v9L5.8 9.7H3.6z"/><path d="M11.3 6.1a2.7 2.7 0 010 3.8"/></svg>',
+};
+
+let openPanelId = null;
+let openDrawerId = null;
+/** 被固定的面板。固定后点目录跳转不会再自动收起 */
+const pinnedPanels = new Set();
+/** @type {Map<string, {title:string, render:(c:HTMLElement)=>void, side?:'left'|'right', pinnable?:boolean}>} */
+const panels = new Map();
+
+let toastTimer = 0;
+
+/** @param {string} id @param {boolean} on */
+function setToolbarButtonActive(id, on) {
+  for (const b of el.actions.querySelectorAll('.tb-icon-btn')) {
+    if (b.dataset.panel === id) b.classList.toggle('active', on);
+  }
+}
+
+/** 固定按钮只在"可固定"的当前面板上出现 */
+function syncPinButton() {
+  const def = openPanelId ? panels.get(openPanelId) : null;
+  const show = !!(def && def.pinnable);
+  el.pin.hidden = !show;
+  const on = show && !!openPanelId && pinnedPanels.has(openPanelId);
+  el.pin.classList.toggle('on', on);
+  el.pin.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+
+const ui = {
+  registerPanel(id, def) { panels.set(id, def); },
+
+  unregisterPanel(id) {
+    panels.delete(id);
+    if (openPanelId === id) ui.closePanel(id);
+    if (openDrawerId === id) ui.closeDrawer(id);
+  },
+
+  /** @param {string} id */
+  openPanel(id) {
+    const def = panels.get(id);
+    if (!def) return;
+    if (def.side === 'right') { ui.openDrawer(id, def); return; }
+    openPanelId = id;
+    el.panelTitle.textContent = def.title;
+    el.panel.classList.remove('hidden');
+    def.render(el.panelBody);
+    setToolbarButtonActive(id, true);
+    syncPinButton();
+    if (ui.onPanelToggle) ui.onPanelToggle();
+  },
+
+  /**
+   * 右侧抽屉：浮在正文上，不改版心宽度，所以不用作废高度缓存。
+   * @param {string} id
+   * @param {{title:string, render:(c:HTMLElement)=>void}} def
+   */
+  openDrawer(id, def) {
+    openDrawerId = id;
+    el.drawerTitle.textContent = def.title;
+    el.drawerBody.replaceChildren();
+    el.drawer.classList.remove('hidden');
+    el.drawer.setAttribute('aria-hidden', 'false');
+    def.render(el.drawerBody);
+    setToolbarButtonActive(id, true);
+  },
+
+  /** @param {string} [id] */
+  closeDrawer(id) {
+    if (!openDrawerId || (id && id !== openDrawerId)) return;
+    const closed = openDrawerId;
+    openDrawerId = null;
+    el.drawer.classList.add('hidden');
+    el.drawer.setAttribute('aria-hidden', 'true');
+    setToolbarButtonActive(closed, false);
+    setTimeout(() => {
+      if (openDrawerId === null) el.drawerBody.replaceChildren();
+    }, 240);
+  },
+
+  /** @param {string} [id] 省略 id 时把左侧面板和右侧抽屉一起收起 */
+  closePanel(id) {
+    if (id && id === openDrawerId) { ui.closeDrawer(id); return; }
+    if (openPanelId && (!id || id === openPanelId)) {
+      const closed = openPanelId;
+      openPanelId = null;
+      el.panel.classList.add('hidden');
+      setToolbarButtonActive(closed, false);
+      syncPinButton();
+      // 收起动画结束后再清空，避免内容在动画中途消失造成闪烁
+      setTimeout(() => {
+        if (openPanelId === null) el.panelBody.replaceChildren();
+      }, 240);
+      if (ui.onPanelToggle) ui.onPanelToggle();
+    }
+    if (!id) ui.closeDrawer();
+  },
+
+  /** @param {string} id */
+  togglePanel(id) {
+    const def = panels.get(id);
+    if (def && def.side === 'right') {
+      if (openDrawerId === id) ui.closeDrawer(id);
+      else ui.openPanel(id);
+      return;
+    }
+    if (openPanelId === id) ui.closePanel(id);
+    else ui.openPanel(id);
+  },
+
+  panelOpen: () => openDrawerId || openPanelId,
+
+  drawerOpen: () => openDrawerId,
+
+  /** @param {string} id @param {boolean} on */
+  setPinned(id, on) {
+    if (on) pinnedPanels.add(id);
+    else pinnedPanels.delete(id);
+    if (openPanelId === id) syncPinButton();
+  },
+
+  /** @param {string} id */
+  isPinned(id) { return pinnedPanels.has(id); },
+
+  /** @param {string|null} id */
+  togglePin(id) {
+    if (!id) return;
+    const on = !pinnedPanels.has(id);
+    ui.setPinned(id, on);
+    if (ui.onPin) ui.onPin(id, on);
+  },
+
+  /**
+   * 固定状态变化时通知功能层（目录用它把状态写进设置）。
+   * @type {null | ((id:string, on:boolean)=>void)}
+   */
+  onPin: null,
+
+  /**
+   * 面板开合会改变正文可用宽度，进而改变所有章节的高度。
+   * 由 boot 在 view 就绪后挂上，负责作废高度缓存并复位阅读位置。
+   * @type {null | (()=>void)}
+   */
+  onPanelToggle: null,
+
+  /**
+   * @param {{id:string, label:string, title?:string, onClick:()=>void}} opt
+   * @returns {()=>void} 移除
+   */
+  addToolbarButton(opt) {
+    const b = document.createElement('button');
+    b.className = 'tb-icon-btn';
+    b.title = opt.title || opt.label;
+    b.dataset.panel = opt.id;
+    if (ICONS[opt.id]) b.insertAdjacentHTML('afterbegin', ICONS[opt.id]);
+    const span = document.createElement('span');
+    span.textContent = opt.label;
+    b.appendChild(span);
+    b.addEventListener('click', opt.onClick);
+    el.actions.appendChild(b);
+    return () => b.remove();
+  },
+
+  /**
+   * 单独控制某个顶栏按钮的选中态。
+   * 面板类按钮由 openPanel/closePanel 统一管，但朗读控制条不是面板，
+   * 需要自己上报"我开着呢"。
+   * @param {string} id
+   * @param {boolean} on
+   */
+  setToolbarActive(id, on) {
+    const b = el.actions.querySelector('.tb-icon-btn[data-panel="' + id + '"]');
+    if (b) b.classList.toggle('active', !!on);
+  },
+
+  setStatus(text) { el.statusText.textContent = text; },
+  setProgress(text) { el.progressText.textContent = text; },
+  setTtsState() { /* 供功能上报状态，当前由状态栏承担展示 */ },
+
+  toast(message) {
+    el.toast.textContent = message;
+    el.toast.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.toast.classList.add('hidden'), 2600);
+  },
+};
+
+el.panelClose.addEventListener('click', () => ui.closePanel(openPanelId || undefined));
+el.pin.addEventListener('click', () => ui.togglePin(openPanelId));
+el.drawerClose.addEventListener('click', () => ui.closeDrawer());
+el.back.addEventListener('click', () => { location.href = '../library/index.html'; });
+
+// ── 启动 ───────────────────────────────────────────────
+(async function main() {
+  const params = new URLSearchParams(location.search);
+  const bookId = params.get('book');
+  if (!bookId) {
+    location.replace('../library/index.html');
+    return;
+  }
+
+  el.scroller.innerHTML = '<div class="skeleton">正在打开…</div>';
+
+  try {
+    const saved = await db.loadSettings();
+    Object.assign(settings, saved);
+    applySettings(settings);
+
+    const buffer = await db.loadBookFile(bookId);
+    const bookData = await parser.open(buffer);
+
+    const book = {
+      id: bookId,
+      meta: bookData.meta,
+      chapters: bookData.chapters,
+      toc: bookData.toc,
+    };
+
+    document.title = book.meta.title + ' · 阅读';
+    el.bookTitle.textContent = book.meta.title + (book.meta.creator ? ' — ' + book.meta.creator : '');
+    el.scroller.replaceChildren();
+
+    // 更新书架排序用的最近打开时间，失败无所谓
+    db.touchBook(bookId).catch(() => { /* noop */ });
+
+    // ── 渲染基础设施 ──
+    const sheet = createChapterSheet();
+    const highlights = new Highlighter();
+    const events = new EventBus();
+
+    const virtualizer = new Virtualizer(el.scroller, { estimate: 900 });
+    virtualizer.setCount(book.chapters.length);
+
+    /** @type {Map<number, ChapterView>} */
+    const mounted = new Map();
+    /** @type {Map<number, Promise<ChapterView|null>>} */
+    const loading = new Map();
+    /** @type {Map<string, string>} */
+    const blobUrls = new Map();
+
+    /**
+     * 把书内资源解析成 blob URL。同一张图只解码一次。
+     * @param {string} path
+     */
+    async function resolveResource(path) {
+      const cached = blobUrls.get(path);
+      if (cached) return cached;
+      const buf = await parser.resource(path);
+      const url = URL.createObjectURL(new Blob([buf], { type: mimeOf(path) }));
+      blobUrls.set(path, url);
+      return url;
+    }
+
+    /**
+     * 确保某章已挂载，返回它的视图。
+     * @param {number} index
+     * @returns {Promise<ChapterView|null>}
+     */
+    async function ensureChapter(index) {
+      const exist = mounted.get(index);
+      if (exist) return exist;
+      const inflight = loading.get(index);
+      if (inflight) return inflight;
+
+      const task = (async () => {
+        try {
+          const { html, basePath } = await parser.chapter(index);
+          const built = await buildChapter({ html, basePath, resolveResource });
+          const cv = new ChapterView(sheet);
+          cv.render(built.fragment);
+          mounted.set(index, cv);
+          virtualizer.mount(index, cv.host);
+          return cv;
+        } catch (err) {
+          console.error('[reader] 章节加载失败：' + index, err);
+          const cv = new ChapterView(sheet);
+          const tip = document.createElement('p');
+          tip.textContent = '这一章加载失败：' + (err && err.message);
+          cv.render(tip);
+          mounted.set(index, cv);
+          virtualizer.mount(index, cv.host);
+          return cv;
+        } finally {
+          loading.delete(index);
+        }
+      })();
+
+      loading.set(index, task);
+      return task;
+    }
+
+    /** @param {number} index */
+    function releaseChapter(index) {
+      const cv = mounted.get(index);
+      if (!cv) return;
+      virtualizer.unmount(index);
+      mounted.delete(index);
+      cv.destroy();
+    }
+
+    let lastChapter = -1;
+
+    virtualizer.onChange = (start, end) => {
+      // 先卸载越界的，再挂载进入的——顺序反了会让内存峰值翻倍
+      for (const i of Array.from(mounted.keys())) {
+        if (i < start || i > end) releaseChapter(i);
+      }
+      for (let i = start; i <= end; i++) {
+        if (!mounted.has(i)) ensureChapter(i);
+      }
+
+      const cur = virtualizer.currentIndex();
+      if (cur !== lastChapter) {
+        lastChapter = cur;
+        events.emit('view:chapter', cur);
+        updateChrome();
+      }
+    };
+
+    /**
+     * 刷新顶栏进度条和状态栏章节指示。
+     * 只写两个属性，不触发布局读取，可以在滚动里每帧调用。
+     */
+    function updateChrome() {
+      const idx = view.currentIndex();
+      el.progressBar.style.transform = 'scaleX(' + view.percent().toFixed(4) + ')';
+      el.chapterText.textContent = '第 ' + (idx + 1) + ' / ' + view.count + ' 章';
+      el.toolbar.classList.toggle('scrolled', el.scroller.scrollTop > 2);
+    }
+
+    // ── 视图 API ──
+    const view = {
+      scroller: el.scroller,
+      count: book.chapters.length,
+
+      currentIndex: () => virtualizer.currentIndex(),
+      chapterView: (i) => mounted.get(i) || null,
+      ensureChapter,
+
+      /**
+       * 节点 → 它所在的章节视图。
+       * 选中文本可能落在任意一个已挂载的 Shadow Root 里，
+       * 只有这里知道哪些章节当前是挂着的，所以定位必须由宿主提供。
+       * @param {Node} node
+       * @returns {{index:number, view:ChapterView}|null}
+       */
+      chapterViewContaining(node) {
+        if (!node) return null;
+        for (const [index, cv] of mounted) {
+          if (cv.root.contains(node)) return { index, view: cv };
+        }
+        return null;
+      },
+
+      percent() {
+        return Math.min(1, Math.max(0, (virtualizer.currentIndex() + virtualizer.ratioInCurrent()) / view.count));
+      },
+
+      percentText() {
+        const p = view.percent() * 100;
+        return p < 0.05 ? '0%' : p.toFixed(1) + '%';
+      },
+
+      ratioInCurrent: () => virtualizer.ratioInCurrent(),
+
+      /**
+       * @param {number} index
+       * @param {string} [fragment]
+       */
+      async goto(index, fragment) {
+        const target = Math.min(view.count - 1, Math.max(0, index));
+        // 先挂载再滚动：按估计高度滚过去，等这一章量完高度，锚点又会跑位
+        const cv = await ensureChapter(target);
+        // 挂载时的高度测量排在这一帧，等它跑完偏移才是准的
+        await new Promise((r) => requestAnimationFrame(r));
+
+        let top = virtualizer.offsets[target] || 0;
+        // 片段可能是 #id，也可能是老书里的 <a name="id">；findAnchor 两种都认
+        const anchor = cv && fragment ? cv.findAnchor(fragment) : null;
+        if (anchor && cv) {
+          const scrollerRect = el.scroller.getBoundingClientRect();
+          const hostRect = cv.host.getBoundingClientRect();
+          const hostTop = hostRect.top - scrollerRect.top + el.scroller.scrollTop;
+          top = hostTop + (anchor.getBoundingClientRect().top - hostRect.top) - 10;
+        }
+        el.scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
+
+        lastChapter = target;
+        events.emit('view:chapter', target);
+      },
+
+      scrollToIndex: (i, smooth) => virtualizer.scrollToIndex(i, smooth),
+      scrollToRatio: (i, r) => virtualizer.scrollToRatio(i, r),
+
+      /**
+       * 用文本锚点恢复位置。锚点失效时退回百分比。
+       * @param {any} anchor
+       * @param {number} ratio
+       */
+      async restoreAnchor(anchor, ratio) {
+        virtualizer.scrollToIndex(anchor.c);
+        const cv = await ensureChapter(anchor.c);
+        if (!cv) { virtualizer.scrollToRatio(anchor.c, ratio); return; }
+        await new Promise((r) => requestAnimationFrame(r));
+
+        const pos = resolveAnchor(anchor, cv.blockTexts());
+        const range = cv.rangeAt(pos.block, pos.offset);
+        if (!range) { virtualizer.scrollToRatio(anchor.c, ratio); return; }
+
+        const rect = range.getBoundingClientRect();
+        const base = el.scroller.getBoundingClientRect();
+        el.scroller.scrollBy({ top: rect.top - base.top - 40 });
+      },
+
+      invalidateHeights() {
+        virtualizer.invalidateHeights();
+        requestAnimationFrame(() => virtualizer.remeasure());
+      },
+    };
+
+    // 滚动节流上报，进度功能据此落盘
+    let scrollRaf = 0;
+    el.scroller.addEventListener('scroll', () => {
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        updateChrome();
+        events.emit('view:scroll', virtualizer.currentIndex());
+      });
+    }, { passive: true });
+
+    // 宽度变化 → 所有已测高度作废
+    let resizeTimer = 0;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => view.invalidateHeights(), 150);
+    });
+
+    // 面板开合同样会改变正文宽度。等滑出动画结束再作废高度，
+    // 并按"原来的章 + 章内比例"把位置放回去，否则读者会莫名其妙往回跳一段。
+    let panelTimer = 0;
+    ui.onPanelToggle = () => {
+      clearTimeout(panelTimer);
+      // 只重测已挂载章节的高度，不动 scrollTop。
+      // 以前这里是"作废全部高度 + 按章内比例还原"，但远处章节只有 800px 的
+      // 估计高度，按估计值算出的绝对位置会差出好几章——目录跳转后被弹回原处就是这么来的。
+      // 保持像素位置最多让正文错半行，比整章跳走好得多。
+      panelTimer = setTimeout(() => virtualizer.remeasure(), 260);
+    };
+
+    // ── 组装 ctx ──
+    // 缓存放在宿主这一层：朗读功能要用它，设置面板要展示/清空它，
+    // 两边都通过 ctx 拿，谁都不用 import 谁。
+    const ttsCache = new TtsCache({ budgetBytes: (settings.ttsCacheMB || 64) * 1024 * 1024 });
+
+    const ctx = {
+      book,
+      view,
+      highlights,
+      events,
+      ui,
+      settings: settingsApi,
+      ttsCache,
+      capabilityReport: capability.report(),
+      log: console,
+    };
+
+    // 缓存上限跟着设置走
+    const stopCacheWatch = settingsApi.subscribe((patch) => {
+      if ('ttsCacheMB' in patch) ttsCache.setBudget((patch.ttsCacheMB || 64) * 1024 * 1024);
+    });
+
+    const registry = new Registry(ctx)
+      .register(tocFeature)
+      .register(progressFeature)
+      .register(searchFeature)
+      .register(shortcutsFeature)
+      .register(settingsFeature)
+      .register(ttsFeature);
+
+    await registry.activateAll();
+
+    ui.setProgress('0%');
+    updateChrome();
+
+    // 封面预取，避免书架回退时白屏
+    if (book.meta.coverHref) {
+      resolveResource(book.meta.coverHref).catch(() => { /* 没有封面不影响阅读 */ });
+    }
+
+    // 先渲染首屏，再让进度功能恢复位置——顺序不能反，
+    // 否则恢复时目标章节还没测量高度，滚过去会落在错误位置。
+    requestAnimationFrame(() => {
+      events.emit('view:ready', true);
+      ui.setProgress(view.percentText());
+      // 上次固定住的目录，这次直接贴回左侧
+      if (settings.tocPinned) {
+        // 冷启动时开面板会触发"按当前章复位"，可进度恢复还没跑完，
+        // 会把人拽回第一页。这里只作废高度、不动阅读位置。
+        const hook = ui.onPanelToggle;
+        ui.onPanelToggle = () => virtualizer.invalidateHeights();
+        ui.setPinned('toc', true);
+        ui.openPanel('toc');
+        ui.onPanelToggle = hook;
+      }
+    });
+
+    // 离开时释放 Worker 与 blob URL
+    window.addEventListener('pagehide', () => {
+      stopCacheWatch();
+      for (const url of blobUrls.values()) URL.revokeObjectURL(url);
+      blobUrls.clear();
+      parser.close();
+    });
+  } catch (err) {
+    console.error(err);
+    el.scroller.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'skeleton';
+    box.textContent = '打开失败：' + (err && err.message || err);
+    el.scroller.appendChild(box);
+  }
+})();

@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "青简 Qingjian — 本地 EPUB 阅读器",
+  "short_name": "青简",
+  "version": "1.0.0",
+  "description": "完全本地运行的 EPUB 阅读器：分章虚拟滚动、全文搜索、标注、Edge 朗读。书籍与进度只留在你的浏览器里。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZp/NtRKOJPdciM0qlN1+LtOPWK15uV43bOgEDqbyxIYwiys+DH3+P5TLUX6YFMDkrss2zzwBjptiWlYFoqnrdUOCe/sFDAtd5tZQ4JFDqP+ydrSr4C+2B9nmqXDNIN5+7pzYJiZVbIqdnwfxC7Wu6//VY8yLirmKcsxY9W93GdER/bveQVfTkNVzr8fuQk55v03xIZvO/S3HgVvXOajCAv8iuZOo4yGe+CDL/db6X2SbCg7Sr6L007ZbPy4VXlN1GlcdhJkUXWi1nywcvThdENSMDBxOlYI5KsptXmlgisWSPru/BX8bJjaIzf2qjerKenVTiuaWW+4+AMGuNarPwIDAQAB",
+  "minimum_chrome_version": "114",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "wss://speech.platform.bing.com/*"
+  ],
+  "background": {
+    "service_worker": "src/background/index.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "打开青简",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

@@ -1,0 +1,641 @@
+/**
+ * 朗读功能。
+ *
+ * 结构：功能负责"读哪一句、画哪一段"，提供方负责"怎么发声"。
+ * 两者之间只有一个很窄的接口（speak 返回带 done/pause/cancel 的句柄），
+ * 所以换一家语音服务不需要动这里的任何逻辑。
+ *
+ * 一条硬规则：朗读过程中绝不改动正文 DOM。
+ * 当前句和当前词都用 Highlight API 画，滚动用 scrollBy。
+ * 一旦用插入 <span> 的方式做高亮，长章节滚动会持续重排，帧率立刻塌。
+ *
+ * 交互：控制条是底部悬浮的，不占正文宽度，也不遮挡侧栏。
+ *
+ * 七件事都在这个文件里闭环：
+ *   起点     getSelection → 章节视图 → 队列下标
+ *   断点     progress 之外单独存一张表，按书写入，节流 1.2s
+ *   定时     sleepUntil + 1s 心跳，到点 stop
+ *   失败     连接/合成失败重试一次；仍失败就跳过该句并提示，不拖垮整段
+ *   分句     队列由 queue.js 生成，跳过脚注/注释
+ *   操作     上一句 / 后退 / 播放暂停 / 快进 / 下一句 / 语速
+ *   缓存     交给 ctx.ttsCache（IndexedDB + LRU），这里只负责转交
+ */
+
+import { Disposable } from '../registry.js';
+import { CHANNELS } from '../../render/highlights.js';
+import { buildQueue, indexAtOffset, findResumeIndex } from './queue.js';
+import { EdgeProvider, EDGE_VOICES } from './providers/edge.js';
+import { loadTtsPos, saveTtsPos, clearTtsPos } from '../../platform/db.js';
+
+/** 快进/后退一次跳几句 */
+const SEEK_STEP = 5;
+const SLEEP_CHOICES = [0, 5, 10, 15, 30, 60];
+
+export const ttsFeature = {
+  id: 'tts',
+  deps: [],
+  // 不做 lazy：控制条按钮需要一开始就在。
+  // 真正贵的部分（建立 WebSocket、合成音频）已经推迟到第一次点"开始"。
+
+  /** @param {any} ctx */
+  async activate(ctx) {
+    const d = new Disposable();
+
+    /** @type {any} */
+    let provider = null;
+    let running = false;
+    let paused = false;
+    /** @type {any} */
+    let currentHandle = null;
+
+    let chapterIndex = 0;
+    /** @type {Array<{block:number,start:number,end:number,text:string}>} */
+    let queue = [];
+    let cursor = 0;
+    /** 跳句请求：等当前句被取消、循环回到顶端时再生效 */
+    /** @type {number|null} */
+    let pendingSeek = null;
+
+    /** 我们自己滚动造成的 view:chapter，别被"用户翻页"那条规则误伤 */
+    let selfScrollAt = 0;
+
+    // 睡眠定时
+    let sleepUntil = 0;
+    let sleepTick = 0;
+
+    // 断点
+    /** @type {any} */
+    let savedPos = null;
+    let saveTimer = 0;
+    /**
+     * 最近一次有效选区。点按钮会把选区折叠掉，
+     * 等 click 到达时再去取 getSelection() 就晚了。
+     * @type {{node:Node, offset:number, at:number}|null}
+     */
+    let lastRange = null;
+
+    // ── 悬浮控制条 ──────────────────────────────────────
+    const bar = document.getElementById('tts-bar');
+    const barText = bar ? bar.querySelector('.tts-status-text') : null;
+    const resumeBtn = bar ? bar.querySelector('[data-act="resume"]') : null;
+    const sleepLeft = bar ? bar.querySelector('.tts-sleep-left') : null;
+    const rateSel = /** @type {HTMLSelectElement|null} */ (document.getElementById('tts-rate'));
+    const voiceSel = /** @type {HTMLSelectElement|null} */ (document.getElementById('tts-voice'));
+    const sleepSel = /** @type {HTMLSelectElement|null} */ (document.getElementById('tts-sleep'));
+
+    const syncBar = () => {
+      if (!bar) return;
+      bar.classList.toggle('playing', running && !paused);
+      const toggle = bar.querySelector('[data-act="toggle"]');
+      if (toggle) toggle.title = !running ? '开始朗读' : (paused ? '继续' : '暂停');
+      for (const act of ['prev', 'next', 'back', 'fwd', 'stop']) {
+        const b = bar.querySelector('[data-act="' + act + '"]');
+        if (b instanceof HTMLButtonElement) b.disabled = !running;
+      }
+      if (resumeBtn instanceof HTMLElement) resumeBtn.hidden = running || !savedPos;
+    };
+
+    const setStatus = (text) => {
+      if (barText) barText.textContent = text;
+      ctx.ui.setStatus(text);
+      syncBar();
+    };
+
+    const showBar = () => {
+      if (!bar) return;
+      bar.classList.remove('hidden');
+      ctx.ui.setToolbarActive('tts', true);
+      updateSleepChip();
+      syncBar();
+    };
+
+    const hideBar = () => {
+      if (!bar) return;
+      bar.classList.add('hidden');
+      ctx.ui.setToolbarActive('tts', false);
+    };
+
+    const toggleBar = () => {
+      if (!bar) return;
+      if (bar.classList.contains('hidden')) {
+        showBar();
+        if (!running && savedPos) {
+          setStatus('上次读到第 ' + (savedPos.chapterIndex + 1) + ' 章');
+        }
+      } else {
+        if (running) stop();
+        hideBar();
+      }
+    };
+
+    const clearHighlights = () => {
+      ctx.highlights.clear(CHANNELS.SENTENCE);
+      ctx.highlights.clear(CHANNELS.WORD);
+    };
+
+    // ── 睡眠定时 ────────────────────────────────────────
+    const updateSleepChip = () => {
+      if (!sleepLeft) return;
+      if (!sleepUntil) { sleepLeft.hidden = true; sleepLeft.textContent = ''; return; }
+      const left = Math.max(0, sleepUntil - Date.now());
+      const sec = Math.ceil(left / 1000);
+      sleepLeft.hidden = false;
+      sleepLeft.textContent = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+    };
+
+    /** @param {number} minutes 0 = 关闭 */
+    const setSleep = (minutes) => {
+      if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
+      if (!minutes) {
+        sleepUntil = 0;
+        updateSleepChip();
+        if (sleepSel) sleepSel.value = '0';
+        return;
+      }
+      sleepUntil = Date.now() + minutes * 60000;
+      updateSleepChip();
+      sleepTick = setInterval(() => {
+        updateSleepChip();
+        if (Date.now() < sleepUntil) return;
+        clearInterval(sleepTick);
+        sleepTick = 0;
+        sleepUntil = 0;
+        updateSleepChip();
+        if (sleepSel) sleepSel.value = '0';
+        if (running) {
+          stop();
+          ctx.ui.toast('定时时间到，朗读已停止');
+        }
+      }, 1000);
+    };
+
+    // ── 断点续读 ────────────────────────────────────────
+    const persist = () => {
+      const item = queue[cursor];
+      if (!item) return;
+      const rec = {
+        bookId: ctx.book.id,
+        chapterIndex,
+        block: item.block,
+        start: item.start,
+        text: item.text,
+        percent: ctx.view.percent(),
+        updatedAt: Date.now(),
+      };
+      savedPos = rec;
+      saveTtsPos(rec).catch(() => { /* 断点写失败不值得打断朗读 */ });
+    };
+
+    const queueSave = () => {
+      if (saveTimer) return;
+      saveTimer = setTimeout(() => { saveTimer = 0; persist(); }, 1200);
+    };
+
+    const flushSave = () => {
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
+      persist();
+    };
+
+    // ── 提供方 ──────────────────────────────────────────
+    const voiceFor = () => {
+      const s = ctx.settings.get();
+      return EDGE_VOICES.some((v) => v.id === s.ttsVoice) ? s.ttsVoice : EDGE_VOICES[0].id;
+    };
+
+    const refreshVoiceOptions = () => {
+      if (!voiceSel) return;
+      const cur = voiceFor();
+      voiceSel.replaceChildren();
+      for (const v of EDGE_VOICES) {
+        const o = document.createElement('option');
+        o.value = v.id;
+        o.textContent = v.label;
+        voiceSel.appendChild(o);
+      }
+      if (cur) voiceSel.value = cur;
+      voiceSel.title = 'Edge 音色';
+    };
+
+    /**
+     * Edge 是唯一的提供方：初始化失败就直接报错。
+     * 不做静默降级——本机没有可降级的本地语音，伪装成功只会让用户以为在念。
+     */
+    const ensureProvider = async () => {
+      if (provider) return provider;
+      const p = new EdgeProvider({ cache: ctx.ttsCache });
+      try {
+        await p.init();
+      } catch (err) {
+        try { p.dispose(); } catch { /* noop */ }
+        throw err;
+      }
+      provider = p;
+      refreshVoiceOptions();
+      return provider;
+    };
+
+    // ── 队列与高亮 ──────────────────────────────────────
+    const skipNotes = () => ctx.settings.get().ttsSkipNotes !== false;
+
+    /** 高亮某一句，并保证它出现在视口里 */
+    const highlightSentence = (cv, item) => {
+      const range = cv.rangeAt(item.block, item.start, item.end - item.start);
+      if (!range) return;
+      ctx.highlights.set(CHANNELS.SENTENCE, [range]);
+
+      const rect = range.getBoundingClientRect();
+      const viewRect = ctx.view.scroller.getBoundingClientRect();
+      if (rect.top < viewRect.top + 40 || rect.bottom > viewRect.bottom - 60) {
+        selfScrollAt = Date.now();
+        ctx.view.scroller.scrollBy({ top: rect.top - viewRect.top - viewRect.height * 0.35 });
+      }
+    };
+
+    /**
+     * 视口顶部那一句。用二分而不是线性扫描：
+     * 一章可能有两千句，逐句 getBoundingClientRect 会把首播拖出几百毫秒。
+     * @param {any} cv
+     * @param {any[]} q
+     */
+    const viewportStart = (cv, q) => {
+      const top = ctx.view.scroller.getBoundingClientRect().top;
+      let lo = 0;
+      let hi = q.length - 1;
+      let ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const range = cv.rangeAt(q[mid].block, q[mid].start, 1);
+        const t = range ? range.getBoundingClientRect().top : 0;
+        if (t >= top) { ans = mid; hi = mid - 1; } else lo = mid + 1;
+      }
+      return ans >= 0 ? ans : Math.max(0, q.length - 1);
+    };
+
+    // ── 播放循环 ────────────────────────────────────────
+    const stop = (message) => {
+      running = false;
+      paused = false;
+      pendingSeek = null;
+      if (currentHandle) { try { currentHandle.cancel(); } catch { /* noop */ } currentHandle = null; }
+      if (provider) { try { provider.stop(); } catch { /* noop */ } }
+      clearHighlights();
+      flushSave();
+      setStatus(message || '已停止');
+      syncBar();
+    };
+
+    /**
+     * 跳句。不直接改 cursor——那会和播放循环里的 cursor++ 打架。
+     * 这里只登记目标，然后取消当前句，让循环自己在顶端接住。
+     * @param {number} delta
+     */
+    const seek = (delta) => {
+      if (!running || queue.length === 0) return;
+      const target = Math.min(queue.length - 1, Math.max(0, cursor + delta));
+      if (target === cursor) return;
+      pendingSeek = target;
+      paused = false;
+      if (currentHandle) {
+        try { currentHandle.cancel(); } catch { /* noop */ }
+      }
+      syncBar();
+    };
+
+    /**
+     * 念一句。失败重试一次（多半是连接抖动），仍失败就跳过这一句，
+     * 不因为一个坏句子让整段朗读停摆。
+     * @param {any} item
+     * @param {any} cv
+     * @returns {Promise<true|false|'fatal'>} fatal 表示语音服务整体不可用
+     */
+    const speakItem = async (item, cv) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!running) return false;
+
+        let p;
+        try {
+          p = await ensureProvider();
+        } catch (err) {
+          const msg = String((err && err.message) || err || '未知错误');
+          setStatus('Edge 朗读服务不可用');
+          ctx.ui.toast('Edge 朗读服务不可用：' + msg.slice(0, 60));
+          return 'fatal';
+        }
+
+        const opts = { voice: voiceFor(), rate: ctx.settings.get().ttsRate || 0 };
+        // 预取下一句，消掉句间停顿
+        if (queue[cursor + 1]) p.warm(queue[cursor + 1].text, opts);
+
+        try {
+          const handle = await p.speak(item.text, {
+            ...opts,
+            onWord: (charIndex, word) => {
+              if (!word) return;
+              const range = cv.rangeAt(item.block, item.start + charIndex, word.length);
+              if (range) ctx.highlights.set(CHANNELS.WORD, [range]);
+            },
+          });
+          currentHandle = handle;
+          await handle.done;
+          currentHandle = null;
+          return true;
+        } catch (err) {
+          currentHandle = null;
+          console.warn('[reader] 朗读中断', err);
+        }
+      }
+      setStatus('这一句朗读失败，已跳过');
+      return false;
+    };
+
+    /** @param {number} from */
+    const playFrom = async (from) => {
+      cursor = from;
+      // 目录据此展开当前章的分支；只在实际开始念某一章时发
+      ctx.events.emit('tts:chapter', chapterIndex);
+      while (running && cursor < queue.length) {
+        const item = queue[cursor];
+        const cv = await ctx.view.ensureChapter(chapterIndex);
+        if (!cv) { stop('章节不可用'); return; }
+        if (!running) return;
+
+        highlightSentence(cv, item);
+        setStatus(`第 ${chapterIndex + 1} 章 · ${cursor + 1}/${queue.length} 句`);
+        queueSave();
+
+        const result = await speakItem(item, cv);
+        if (result === 'fatal') { stop('Edge 朗读服务不可用'); return; }
+        if (!running) return;
+
+        if (pendingSeek !== null) {
+          cursor = pendingSeek;
+          pendingSeek = null;
+        } else {
+          cursor++;
+        }
+      }
+
+      if (!running) return;
+
+      // 本章读完，自动进入下一章
+      if (chapterIndex < ctx.view.count - 1) {
+        chapterIndex++;
+        selfScrollAt = Date.now();
+        ctx.view.scrollToIndex(chapterIndex);
+        const cv = await ctx.view.ensureChapter(chapterIndex);
+        if (!cv) { stop('章节不可用'); return; }
+        queue = buildQueue(cv, { skipNotes: skipNotes() });
+        playFrom(0);
+      } else {
+        // 先把队列清空，这样 stop 里的"停止时保存断点"就不会把
+        // 刚读完的位置又写回去，和后面的 clearTtsPos 抢执行顺序
+        queue = [];
+        stop('全书读完');
+        clearTtsPos(ctx.book.id).catch(() => { /* noop */ });
+        savedPos = null;
+        syncBar();
+        ctx.ui.toast('全书读完了');
+      }
+    };
+
+    /**
+     * 起点解析：优先用选中文字，其次视口顶部。
+     *
+     * 这里必须缓存上一次有效选区：点控制条上的按钮会把选区折叠掉，
+     * 等 click 事件到达时 getSelection() 已经是空的了，
+     * "选中一段再点朗读"会变成"从视口顶部开始"。
+     *
+     * @returns {{chapterIndex:number, block:number, offset:number, cached?:boolean}|null}
+     */
+    const selectionHit = () => {
+      let sel = null;
+      try { sel = document.getSelection(); } catch { return null; }
+
+      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+        const range = sel.getRangeAt(0);
+        const found = range.startContainer ? ctx.view.chapterViewContaining(range.startContainer) : null;
+        if (found) {
+          const hit = found.view.locate(range.startContainer, range.startOffset);
+          if (hit) return { chapterIndex: found.index, block: hit.block, offset: hit.offset };
+        }
+      }
+
+      // 选区刚被按钮点掉，用缓存的
+      if (lastRange && Date.now() - lastRange.at < 60000) {
+        const found = ctx.view.chapterViewContaining(lastRange.node);
+        if (found) {
+          const hit = found.view.locate(lastRange.node, lastRange.offset);
+          if (hit) {
+            return { chapterIndex: found.index, block: hit.block, offset: hit.offset, cached: true };
+          }
+        }
+      }
+      return null;
+    };
+
+    /** @param {{hit?:any}} [opt] */
+    const start = async (opt = {}) => {
+      if (running) { togglePause(); return; }
+      showBar();
+
+      const hit = opt.hit || selectionHit();
+      // 缓存只消费一次：用过之后连按播放应该回到"从视口开始"
+      if (hit && hit.cached) lastRange = null;
+
+      try {
+        const targetChapter = hit ? hit.chapterIndex : ctx.view.currentIndex();
+        const cv = await ctx.view.ensureChapter(targetChapter);
+        if (!cv) throw new Error('当前章节尚未就绪');
+
+        chapterIndex = targetChapter;
+        queue = buildQueue(cv, { skipNotes: skipNotes() });
+        if (queue.length === 0) throw new Error('这一章没有可读的正文');
+
+        const startAt = hit
+          ? indexAtOffset(queue, hit.block, hit.offset)
+          : viewportStart(cv, queue);
+
+        running = true;
+        paused = false;
+        pendingSeek = null;
+        setStatus('准备中…');
+        syncBar();
+        playFrom(startAt);
+      } catch (err) {
+        running = false;
+        setStatus('无法朗读：' + (err && err.message));
+        ctx.ui.toast('无法朗读：' + (err && err.message));
+      }
+    };
+
+    /** 从上次停下的地方继续 */
+    const resumeSaved = async () => {
+      if (!savedPos || running) return;
+      const target = Math.min(ctx.view.count - 1, Math.max(0, savedPos.chapterIndex));
+      showBar();
+      try {
+        if (target !== ctx.view.currentIndex()) {
+          selfScrollAt = Date.now();
+          await ctx.view.goto(target);
+        }
+        const cv = await ctx.view.ensureChapter(target);
+        if (!cv) throw new Error('章节尚未就绪');
+
+        chapterIndex = target;
+        queue = buildQueue(cv, { skipNotes: skipNotes() });
+        if (queue.length === 0) throw new Error('这一章没有可读的正文');
+
+        const idx = findResumeIndex(queue, savedPos);
+        running = true;
+        paused = false;
+        pendingSeek = null;
+        setStatus('续读中…');
+        syncBar();
+        playFrom(Math.max(0, idx));
+      } catch (err) {
+        running = false;
+        setStatus('无法续读：' + (err && err.message));
+      }
+    };
+
+    const togglePause = () => {
+      if (!running) return;
+      paused = !paused;
+      if (currentHandle) {
+        if (paused) currentHandle.pause();
+        else currentHandle.resume();
+      }
+      setStatus(paused ? '已暂停' : '朗读中');
+      if (paused) flushSave();
+      syncBar();
+    };
+
+    // ── 控制条绑定 ──────────────────────────────────────
+    if (rateSel) {
+      for (let i = -5; i <= 6; i++) {
+        const val = i / 10;
+        const o = document.createElement('option');
+        o.value = String(val);
+        o.textContent = (1 + val).toFixed(1) + 'x';
+        rateSel.appendChild(o);
+      }
+      rateSel.value = String(ctx.settings.get().ttsRate || 0);
+      rateSel.addEventListener('change', () => {
+        ctx.settings.set({ ttsRate: Number(rateSel.value) });
+        // 语速只影响后续句子，正在播的这句不打断
+      });
+    }
+
+    if (voiceSel) {
+      refreshVoiceOptions();
+      voiceSel.addEventListener('change', () => {
+        ctx.settings.set({ ttsVoice: voiceSel.value });
+      });
+    }
+
+    if (sleepSel) {
+      for (const m of SLEEP_CHOICES) {
+        const o = document.createElement('option');
+        o.value = String(m);
+        o.textContent = m === 0 ? '不定时' : m + ' 分钟';
+        sleepSel.appendChild(o);
+      }
+      sleepSel.value = '0';
+      sleepSel.addEventListener('change', () => setSleep(Number(sleepSel.value) || 0));
+    }
+
+    if (bar) {
+      d.listen(bar, 'click', (ev) => {
+        const target = ev.target instanceof Element ? ev.target.closest('[data-act]') : null;
+        if (!target) return;
+        switch (target.getAttribute('data-act')) {
+          case 'toggle':
+            if (running) togglePause();
+            else start();
+            break;
+          case 'stop':
+            stop();
+            break;
+          case 'prev':
+            seek(-1);
+            break;
+          case 'next':
+            seek(1);
+            break;
+          case 'back':
+            seek(-SEEK_STEP);
+            break;
+          case 'fwd':
+            seek(SEEK_STEP);
+            break;
+          case 'resume':
+            resumeSaved();
+            break;
+          case 'close':
+            stop();
+            hideBar();
+            break;
+          default:
+            break;
+        }
+      });
+    }
+
+    d.add(ctx.ui.addToolbarButton({
+      id: 'tts',
+      label: '朗读',
+      title: '朗读 (t)',
+      onClick: toggleBar,
+    }));
+
+    // 记录选区。只存节点和偏移，不做 locate：
+    // selectionchange 触发极其频繁，解析成本留到真正点"开始"那一刻
+    d.listen(document, 'selectionchange', () => {
+      let sel = null;
+      try { sel = document.getSelection(); } catch { return; }
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const range = sel.getRangeAt(0);
+      if (!range.startContainer) return;
+      lastRange = { node: range.startContainer, offset: range.startOffset, at: Date.now() };
+    });
+
+    // 快捷键 / 外部触发：在播就停，没播就开
+    d.add(ctx.events.on('tts:toggle', () => {
+      if (running) stop();
+      else start();
+    }));
+
+    // 用户手动翻到别的章时停止朗读，避免"声音跟着走但高亮留在原地"。
+    // 但自己滚动造成的章节切换要放过，否则读到章末会被自己掐掉。
+    d.add(ctx.events.on('view:chapter', () => {
+      if (!running) return;
+      if (Date.now() - selfScrollAt < 900) return;
+      if (ctx.view.currentIndex() !== chapterIndex) stop();
+    }));
+
+    // 离开页面时把断点落盘
+    d.listen(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && running) flushSave();
+    });
+    d.listen(window, 'pagehide', () => { if (running) flushSave(); });
+
+    // 恢复上次的断点，只为让"续读"按钮出现，不自动开始播放
+    const rec = await loadTtsPos(ctx.book.id).catch(() => null);
+    if (rec) {
+      savedPos = rec;
+      syncBar();
+    }
+
+    d.add(() => {
+      running = false;
+      if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
+      clearHighlights();
+      if (provider) { try { provider.dispose(); } catch { /* noop */ } }
+      provider = null;
+      hideBar();
+    });
+
+    return d;
+  },
+};

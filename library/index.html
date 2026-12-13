@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>青简 · 书架</title>
+  <link rel="stylesheet" href="library.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">青简</div>
+    <div class="top-actions">
+      <label class="btn primary">
+        导入 EPUB
+        <input type="file" id="file-input" accept=".epub,application/epub+zip" multiple hidden>
+      </label>
+    </div>
+  </header>
+
+  <main id="drop-zone">
+    <div id="empty" class="empty hidden">
+      <div class="empty-title">书架是空的</div>
+      <div class="empty-sub">把 EPUB 文件拖进来，或者点右上角「导入 EPUB」</div>
+    </div>
+    <div id="grid" class="grid"></div>
+  </main>
+
+  <div id="drop-hint" class="drop-hint hidden">松手即可导入</div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="library.js"></script>
+</body>
+</html>
