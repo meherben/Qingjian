@@ -173,9 +173,10 @@ export const ttsFeature = {
     };
 
     // ── 断点续读 ────────────────────────────────────────
+    /** @returns {Promise<void>|undefined} 无句可存时返回 undefined */
     const persist = () => {
       const item = queue[cursor];
-      if (!item) return;
+      if (!item) return undefined;
       const rec = {
         bookId: ctx.book.id,
         chapterIndex,
@@ -186,7 +187,7 @@ export const ttsFeature = {
         updatedAt: Date.now(),
       };
       savedPos = rec;
-      saveTtsPos(rec).catch(() => { /* 断点写失败不值得打断朗读 */ });
+      return saveTtsPos(rec).catch(() => { /* 断点写失败不值得打断朗读 */ });
     };
 
     const queueSave = () => {
@@ -196,8 +197,29 @@ export const ttsFeature = {
 
     const flushSave = () => {
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
-      persist();
+      // 把 promise 交回去：返回书架前要等它写完，否则断点会丢
+      return persist();
     };
+
+    /**
+     * 把"正在念的这句"告诉阅读进度。
+     *
+     * 朗读只在本句滚出视口时才滚动，视口顶部常常比当前句靠前几十行，
+     * 让进度自己去猜会记到句子之前。队列里没有句子（还没开始 / 刚读完）就返回
+     * undefined，让进度按视口记——那时视口就是真实位置。
+     * @returns {{chapterIndex:number, block:number, offset:number}|undefined}
+     */
+    const posHint = () => {
+      const item = queue[cursor];
+      if (!item) return undefined;
+      return { chapterIndex, block: item.block, offset: item.start };
+    };
+
+    /**
+     * 暂停 / 停止时把阅读进度一起落盘。
+     * @returns {Promise<any>} 事件处理器返回的写入 promise，等它跑完再跳转
+     */
+    const saveReadingPos = () => Promise.allSettled(ctx.events.emit('progress:capture', posHint()));
 
     // ── 提供方 ──────────────────────────────────────────
     const voiceFor = () => {
@@ -275,7 +297,13 @@ export const ttsFeature = {
     };
 
     // ── 播放循环 ────────────────────────────────────────
-    const stop = (message) => {
+    /**
+     * @param {string} [message]
+     * @param {{saveProgress?:boolean}} [opt]
+     *   saveProgress=false 用于"用户自己翻章把朗读掐掉"：那时队列还停在旧章，
+     *   写进去会把阅读进度拖回上一章，而滚动本身已经在记新位置了。
+     */
+    const stop = (message, opt = {}) => {
       runId++;
       running = false;
       paused = false;
@@ -284,6 +312,7 @@ export const ttsFeature = {
       if (provider) { try { provider.stop(); } catch { /* noop */ } }
       clearHighlights();
       flushSave();
+      if (opt.saveProgress !== false) saveReadingPos();
       setStatus(message || '已停止');
       syncBar();
     };
@@ -549,7 +578,10 @@ export const ttsFeature = {
         else currentHandle.resume();
       }
       setStatus(paused ? '已暂停' : '朗读中');
-      if (paused) flushSave();
+      if (paused) {
+        flushSave();
+        saveReadingPos();
+      }
       syncBar();
     };
 
@@ -659,14 +691,26 @@ export const ttsFeature = {
     d.add(ctx.events.on('view:chapter', () => {
       if (!running) return;
       if (Date.now() - selfScrollAt < 900) return;
-      if (ctx.view.currentIndex() !== chapterIndex) stop();
+      if (ctx.view.currentIndex() !== chapterIndex) stop('已停止', { saveProgress: false });
     }));
 
-    // 离开页面时把断点落盘
+    /**
+     * 离开页面 / 切到后台：断点和阅读进度一起落。
+     * 只落断点的话，重开这本书会落在视口顶部——
+     * 而朗读多数时候并不滚动页面，视口顶部可能比正在念的句子靠前好几段。
+     */
+    const flushAll = () => { flushSave(); saveReadingPos(); };
     d.listen(document, 'visibilitychange', () => {
-      if (document.visibilityState === 'hidden' && running) flushSave();
+      if (document.visibilityState === 'hidden' && running) flushAll();
     });
-    d.listen(window, 'pagehide', () => { if (running) flushSave(); });
+    d.listen(window, 'pagehide', () => { if (running) flushAll(); });
+
+    // 返回书架前再落一次盘，正在播就以"正在念的那一句"为准。
+    // 暂停状态不写：暂停那一刻已经写过，之后用户可能又翻到别处去了，
+    // 再拿旧句子覆盖会把阅读进度拖回句子所在的地方。
+    d.add(ctx.flush.register(() => (running && !paused
+      ? Promise.all([flushSave(), saveReadingPos()])
+      : undefined)));
 
     // 恢复上次的断点，只为让"续读"按钮出现，不自动开始播放
     const rec = await loadTtsPos(ctx.book.id).catch(() => null);

@@ -31,12 +31,16 @@ export class EventBus {
   /**
    * @param {string} type
    * @param {any} [payload]
+   * @returns {any[]} 各处理器的返回值。落盘类事件靠它把 promise 交回调用方去 await，
+   *   否则"发完事件就跳转"会把没写完的事务连页面一起丢掉。
    */
   emit(type, payload) {
     const set = this.map.get(type);
-    if (!set) return;
+    if (!set) return [];
+    const out = [];
     for (const fn of Array.from(set)) {
-      try { fn(payload); } catch (err) { console.error('[reader] 事件处理失败：' + type, err); }
+      try { out.push(fn(payload)); } catch (err) { console.error('[reader] 事件处理失败：' + type, err); }
     }
+    return out;
   }
 }

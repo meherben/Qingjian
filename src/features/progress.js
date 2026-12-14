@@ -50,6 +50,38 @@ function capture(ctx) {
   return { chapterIndex, ratio, anchor: makeAnchor(chapterIndex, b, offset, text, ratio) };
 }
 
+/**
+ * 用外部给的字符位置当锚点（朗读暂停 / 停止时用）。
+ *
+ * 朗读只在本句滚出视口时才滚动，视口顶部往往比正在念的那句靠前几十行，
+ * 用 capture() 会把进度记到句子之前，重开这本书就得往回找。
+ * 所以这里直接用调用方给的位置。前提是那一章还挂着——
+ * 视图已卸载就退回 capture，宁可粗一点也不能写一个错的位置。
+ *
+ * @param {any} ctx
+ * @param {{chapterIndex:number, block:number, offset:number}} hint
+ */
+function captureAt(ctx, hint) {
+  const cv = ctx.view.chapterView(hint.chapterIndex);
+  const blocks = cv ? cv.blocks : null;
+  if (!cv || !blocks || !blocks[hint.block]) return capture(ctx);
+
+  const text = blocks[hint.block].textContent || '';
+  const offset = Math.min(Math.max(0, hint.offset | 0), text.length);
+  // 章内比例：正在看这一章就沿用视口比例；否则按块号估一个，只为进度条不跳变
+  const ratio = ctx.view.currentIndex() === hint.chapterIndex
+    ? ctx.view.ratioInCurrent()
+    : Math.min(1, hint.block / Math.max(1, blocks.length));
+  const percent = Math.min(1, Math.max(0, (hint.chapterIndex + ratio) / Math.max(1, ctx.view.count)));
+
+  return {
+    chapterIndex: hint.chapterIndex,
+    ratio,
+    percent,
+    anchor: makeAnchor(hint.chapterIndex, hint.block, offset, text, ratio),
+  };
+}
+
 export const progressFeature = {
   id: 'progress',
   deps: [],
@@ -59,15 +91,23 @@ export const progressFeature = {
     const d = new Disposable();
     const bookId = ctx.book.id;
 
-    const save = async () => {
+    // 已经走过"离页落盘"就上锁。跳转前后 pagehide / visibilitychange 还会来，
+    // 那两次按视口顶部记，会把刚写好的"正在念的那一句"盖回去。
+    let leaving = false;
+
+    /**
+     * 落盘一次。hint 是朗读给的位置，没给就按视口顶部记。
+     * @param {{chapterIndex:number, block:number, offset:number}|null} [hint]
+     */
+    const save = async (hint) => {
       try {
-        const snap = capture(ctx);
+        const snap = hint ? captureAt(ctx, hint) : capture(ctx);
         await put('progress', {
           bookId,
           chapterIndex: snap.chapterIndex,
           ratio: snap.ratio,
           anchor: snap.anchor,
-          percent: ctx.view.percent(),
+          percent: snap.percent == null ? ctx.view.percent() : snap.percent,
           updatedAt: Date.now(),
         });
         ctx.events.emit('progress:saved', snap);
@@ -80,7 +120,7 @@ export const progressFeature = {
     let timer = 0;
     d.add(ctx.events.on('view:scroll', () => {
       clearTimeout(timer);
-      timer = setTimeout(save, 800);
+      timer = setTimeout(() => { if (!leaving) save(); }, 800);
       ctx.ui.setProgress(ctx.view.percentText());
     }));
     d.add(() => { clearTimeout(timer); });
@@ -88,11 +128,30 @@ export const progressFeature = {
       ctx.ui.setProgress(ctx.view.percentText());
     }));
 
+    // 朗读暂停 / 停止时立刻落盘。它带着"正在念哪一句"，比视口顶部准；
+    // 顺手取消滚动防抖，免得 800ms 后的那次用视口顶部把这条覆盖回去。
+    d.add(ctx.events.on('progress:capture', (hint) => {
+      clearTimeout(timer);
+      timer = 0;
+      ctx.ui.setProgress(ctx.view.percentText());
+      return save(hint || null);
+    }));
+
+    // 返回书架前必落一次盘（boot 会 await 它再跳转）。
+    // 注册顺序有意义：本功能先激活，所以先写视口位置；
+    // 朗读后激活，它写的那一句会把这里覆盖掉——正文在念，句子位置才是真的。
+    d.add(ctx.flush.register(async () => {
+      leaving = true;
+      clearTimeout(timer);
+      timer = 0;
+      await save();
+    }));
+
     // 页面隐藏 / 关闭时必须落盘，否则最后一段阅读会丢
     d.listen(document, 'visibilitychange', () => {
-      if (document.visibilityState === 'hidden') save();
+      if (!leaving && document.visibilityState === 'hidden') save();
     });
-    d.listen(window, 'pagehide', () => { save(); });
+    d.listen(window, 'pagehide', () => { if (!leaving) save(); });
 
     // 恢复上次位置
     const rec = await get('progress', bookId);

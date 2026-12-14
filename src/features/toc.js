@@ -287,9 +287,12 @@ export const tocFeature = {
       };
 
       if (!seeded) {
-        // 默认全折叠：只露出顶层章节，子项等朗读读进来再展开
+        // 一级展开、更深的收起：先看到全部章节，要往下钻再点开。
+        // 按最小深度算"一级"，因为有些书的目录直接从 depth 1 起。
+        let minDepth = 4;
+        for (const row of rows) if (row.depth < minDepth) minDepth = row.depth;
         for (const row of rows) {
-          if (row.kids) collapsed.add(row.idx);
+          if (row.kids && row.depth > minDepth) collapsed.add(row.idx);
         }
         seeded = true;
       }

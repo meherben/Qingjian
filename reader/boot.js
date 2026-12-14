@@ -278,7 +278,21 @@ const ui = {
 el.panelClose.addEventListener('click', () => ui.closePanel(openPanelId || undefined));
 el.pin.addEventListener('click', () => ui.togglePin(openPanelId));
 el.drawerClose.addEventListener('click', () => ui.closeDrawer());
-el.back.addEventListener('click', () => { location.href = '../library/index.html'; });
+
+/** 返回书架前要跑的落盘动作，由 main() 注入（功能通过 ctx.flush 注册进来） */
+let leaveFlush = null;
+
+el.back.addEventListener('click', async () => {
+  el.back.disabled = true;
+  // IndexedDB 写入是异步的，直接 location.href 会把没提交的事务连页面一起丢掉，
+  // 于是"退回书架再打开"就回到了上次的位置。先等落盘跑完再走。
+  try {
+    if (leaveFlush) await leaveFlush();
+  } catch (err) {
+    console.warn('[reader] 离页落盘失败', err);
+  }
+  location.href = '../library/index.html';
+});
 
 // ── 启动 ───────────────────────────────────────────────
 (async function main() {
@@ -484,22 +498,47 @@ el.back.addEventListener('click', () => { location.href = '../library/index.html
 
       /**
        * 用文本锚点恢复位置。锚点失效时退回百分比。
+       *
+       * 这里踩过的坑：目标章落位是准的，但落位后消息队列里还有补量。
+       * 冷启动时上面那些章只有 900px 的估计高度，真身往往一万多像素；
+       * 虚拟列表把它们逐个挂上、量出真高，_recompute 重排 offsets 而 scrollTop 不变，
+       * 正文就被整块推走一两章（实测 12000px/章的排版下推走了 22200px）。
+       * 所以先量上面那一章把大头吃掉，落位后再盯几帧，offset 一变就按锚点纠回来。
+       *
        * @param {any} anchor
        * @param {number} ratio
        */
       async restoreAnchor(anchor, ratio) {
-        virtualizer.scrollToIndex(anchor.c);
-        const cv = await ensureChapter(anchor.c);
-        if (!cv) { virtualizer.scrollToRatio(anchor.c, ratio); return; }
+        const target = Math.min(view.count - 1, Math.max(0, anchor.c));
+        virtualizer.scrollToIndex(target);
+        const cv = await ensureChapter(target);
+        // 上面那一章的高度直接决定目标章的绝对位置，先把它量出来
+        if (target > 0) await ensureChapter(target - 1).catch(() => null);
+        if (!cv) { virtualizer.scrollToRatio(target, ratio); return; }
         await new Promise((r) => requestAnimationFrame(r));
 
-        const pos = resolveAnchor(anchor, cv.blockTexts());
-        const range = cv.rangeAt(pos.block, pos.offset);
-        if (!range) { virtualizer.scrollToRatio(anchor.c, ratio); return; }
+        /** 按文本锚点落一次位，锚点已失效返回 false */
+        const place = () => {
+          const pos = resolveAnchor(anchor, cv.blockTexts());
+          const range = cv.rangeAt(pos.block, pos.offset);
+          if (!range) return false;
+          const rect = range.getBoundingClientRect();
+          const base = el.scroller.getBoundingClientRect();
+          el.scroller.scrollBy({ top: rect.top - base.top - 40 });
+          return true;
+        };
 
-        const rect = range.getBoundingClientRect();
-        const base = el.scroller.getBoundingClientRect();
-        el.scroller.scrollBy({ top: rect.top - base.top - 40 });
+        if (!place()) { virtualizer.scrollToRatio(target, ratio); return; }
+
+        // 缓冲区的邻居章还会补量一两次，每次都会把正文推一段。稳住再收手。
+        let last = virtualizer.offsets[target] || 0;
+        for (let i = 0; i < 6; i++) {
+          await new Promise((r) => requestAnimationFrame(r));
+          const now = virtualizer.offsets[target] || 0;
+          if (now === last) break;
+          last = now;
+          place();
+        }
       },
 
       invalidateHeights() {
@@ -543,6 +582,29 @@ el.back.addEventListener('click', () => { location.href = '../library/index.html
     // 两边都通过 ctx 拿，谁都不用 import 谁。
     const ttsCache = new TtsCache({ budgetBytes: (settings.ttsCacheMB || 64) * 1024 * 1024 });
 
+    /**
+     * 离页落盘：功能把自己的"保存现场"注册进来，返回书架前按注册顺序依次 await。
+     * 顺序是有意义的——阅读进度先写视口位置，朗读后写"正在念的那一句"覆盖它，
+     * 所以正在朗读时退出去，再打开会回到那一句，而不是那一屏的顶部。
+     */
+    const flushers = [];
+    const flushApi = {
+      /** @param {() => any} fn @returns {() => void} 注销 */
+      register(fn) {
+        flushers.push(fn);
+        return () => {
+          const i = flushers.indexOf(fn);
+          if (i >= 0) flushers.splice(i, 1);
+        };
+      },
+      async run() {
+        for (const fn of flushers) {
+          try { await fn(); } catch (err) { console.warn('[reader] 离页落盘失败', err); }
+        }
+      },
+    };
+    leaveFlush = () => flushApi.run();
+
     const ctx = {
       book,
       view,
@@ -551,6 +613,7 @@ el.back.addEventListener('click', () => { location.href = '../library/index.html
       ui,
       settings: settingsApi,
       ttsCache,
+      flush: flushApi,
       capabilityReport: capability.report(),
       log: console,
     };
