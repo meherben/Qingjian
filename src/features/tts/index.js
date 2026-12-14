@@ -719,6 +719,14 @@ export const ttsFeature = {
       syncBar();
     }
 
+    // 控制条默认展开：一进来就能看见"开始 / 续读"，不必先去顶栏找朗读按钮。
+    // 用户收起后不再自动弹回，下一次要它出来得自己点按钮或按 t。
+    // 状态行只写条上的那行字，不动顶栏状态——那里留给章节和进度。
+    if (bar) {
+      if (rec && barText) barText.textContent = '上次读到第 ' + (rec.chapterIndex + 1) + ' 章';
+      showBar();
+    }
+
     d.add(() => {
       stop();
       if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
