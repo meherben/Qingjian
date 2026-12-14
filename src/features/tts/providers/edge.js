@@ -16,6 +16,17 @@ const BASE = 'wss://speech.platform.bing.com/consumer/speech/synthesize/readalou
 const CHROMIUM_VERSION = '143.0.3650.75';
 const OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 
+/**
+ * 每句首尾的淡入淡出时长（秒）。
+ *
+ * 破音的来源不是合成质量，而是拼接方式：一句 mp3 播完时波形还在非零振幅上，
+ * 下一句立刻从零开始，中间那一下硬切就是"啪"的一声；
+ * 停止、跳句时把正在发声的 <audio> 直接 pause / 清 src 也一样。
+ * 12ms 淡入、35ms 淡出短到听不出音量变化，但足以把跳变抚平。
+ */
+const FADE_IN = 0.012;
+const FADE_OUT = 0.035;
+
 export const EDGE_VOICES = [
   { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 女 · 中文' },
   { id: 'zh-CN-XiaoyiNeural', label: '晓伊 · 女 · 中文' },
@@ -85,6 +96,18 @@ export class EdgeProvider {
     this.store = cache;
     this.connecting = null;
     this.currentAudio = null;
+    /** 全流程共用一个 AudioContext：每句新建会反复重采样，反而更不稳 */
+    /** @type {AudioContext|null} */
+    this.ac = null;
+    /** 解码后的音频，按 cacheKey 存；只留最近几句，防止长读堆内存 */
+    /** @type {Map<string, AudioBuffer>} */
+    this.buffers = new Map();
+    /** 正在通过 Web Audio 发声的那一句如何静音（由句柄注册） */
+    /** @type {(() => void)|null} */
+    this.activeSilence = null;
+    /** 解码失败的句子改用 <audio>，这里记一笔避免每次都重试解码 */
+    /** @type {Set<string>} */
+    this.undecodable = new Set();
   }
 
   async init() {
@@ -310,6 +333,22 @@ export class EdgeProvider {
     const { blob, boundaries } = await this.synthesize(text, opts);
     if (blob.size === 0) throw new Error('朗读服务返回空音频');
 
+    // 优先 Web Audio：只有这条路上才做得了首尾淡入淡出。
+    // 解码失败（极少数畸形 mp3）就退回 <audio>，功能不受影响。
+    const buffer = await this._decode(blob, cacheKey(opts.voice, opts.rate || 0, text));
+    if (buffer) return this._playBuffer(buffer, text, opts, boundaries);
+    return this._playElement(blob, text, opts, boundaries);
+  }
+
+  /**
+   * 退路：直接用 <audio> 播。
+   * 功能完全一样，代价是句与句、停止时会有轻微接缝声。
+   * @param {Blob} blob
+   * @param {string} text
+   * @param {any} opts
+   * @param {Array<{t:number,text:string}>} boundaries
+   */
+  _playElement(blob, text, opts, boundaries) {
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
     audio.preload = 'auto';
@@ -389,16 +428,213 @@ export class EdgeProvider {
     };
   }
 
+  /** 全流程共用一个 AudioContext，创建失败就返回 null（调用方退回 <audio>） */
+  /** @returns {AudioContext|null} */
+  _audioContext() {
+    if (this.ac) return this.ac;
+    const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      this.ac = new Ctor({ latencyHint: 'playback' });
+    } catch {
+      return null;
+    }
+    return this.ac;
+  }
+
+  /**
+   * mp3 → AudioBuffer，按 cacheKey 记忆最近 8 句。
+   * @param {Blob} blob
+   * @param {string} key
+   * @returns {Promise<AudioBuffer|null>} null 表示这句只能用 <audio> 播
+   */
+  async _decode(blob, key) {
+    const hit = this.buffers.get(key);
+    if (hit) {
+      // 挪到队尾，维持"最近用过的 8 句"
+      this.buffers.delete(key);
+      this.buffers.set(key, hit);
+      return hit;
+    }
+    if (this.undecodable.has(key)) return null;
+
+    const ac = this._audioContext();
+    if (!ac) return null;
+    try {
+      const buffer = await ac.decodeAudioData(await blob.arrayBuffer());
+      this.buffers.set(key, buffer);
+      for (const k of this.buffers.keys()) {
+        if (this.buffers.size <= 8) break;
+        this.buffers.delete(k);
+      }
+      return buffer;
+    } catch {
+      // 真的解不开就记住，别每读一次都白试一遍
+      this.undecodable.add(key);
+      if (this.undecodable.size > 64) this.undecodable.clear();
+      return null;
+    }
+  }
+
+  /**
+   * 用 Web Audio 播一句。
+   *
+   * 和 <audio> 的差别只有两点，但正是这两点决定了有没有破音：
+   *   1. 每句开头 12ms 淡入、结尾 35ms 淡出，波形不会在非零振幅上被硬切；
+   *   2. 停止和跳句也走同一套淡出，而不是直接 pause + 清 src。
+   * 另外暂停/继续用"记住偏移 + 新建 source"实现，节拍比来回 play() 稳。
+   *
+   * @param {AudioBuffer} buffer
+   * @param {string} text
+   * @param {{voice:string, rate:number, onWord?:(charIndex:number, word:string)=>void}} opts
+   * @param {Array<{t:number, text:string}>} boundaries
+   */
+  _playBuffer(buffer, text, opts, boundaries) {
+    const ac = this._audioContext();
+    /** @type {AudioBufferSourceNode|null} */
+    let src = null;
+    const gain = ac.createGain();
+    gain.gain.value = 0;
+    gain.connect(ac.destination);
+
+    const total = buffer.duration;
+    let stopped = false;
+    let playing = false;
+    /** 已经播过的秒数，暂停后从这里接上 */
+    let offset = 0;
+    let startedAt = 0;
+    let raf = 0;
+    let spoken = -1;
+    /** 词在原文里的搜索起点。必须单调前进，否则重复词会一直亮第一个 */
+    let searchFrom = 0;
+
+    const elapsed = () => (playing ? Math.min(total, offset + (ac.currentTime - startedAt)) : offset);
+
+    const tick = () => {
+      if (stopped || !playing) return;
+      const ms = elapsed() * 1000;
+
+      let next = spoken;
+      while (next + 1 < boundaries.length && boundaries[next + 1].t <= ms) next++;
+      if (next !== spoken) {
+        spoken = next;
+        const b = boundaries[spoken];
+        if (b && b.text && opts.onWord) {
+          let at = text.indexOf(b.text, searchFrom);
+          if (at < 0) at = text.indexOf(b.text);
+          if (at >= 0) {
+            searchFrom = at + b.text.length;
+            opts.onWord(at, b.text);
+          }
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+
+    /** 把正在发声的 source 用 10ms 淡出收掉。不 settle，留着让调用方决定后续 */
+    const silence = () => {
+      const node = src;
+      src = null;
+      playing = false;
+      cancelAnimationFrame(raf);
+      if (!node) return;
+      node.onended = null;
+      const t = ac.currentTime;
+      try {
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(gain.gain.value, t);
+        gain.gain.linearRampToValueAtTime(0, t + 0.01);
+      } catch { /* 上下文已关闭 */ }
+      try { node.stop(t + 0.02); } catch { /* 已经停了 */ }
+    };
+    this.activeSilence = silence;
+
+    // 取消时必须主动 resolve，否则播放循环会永远等在这一句上
+    let settle = () => {};
+    const done = new Promise((resolve, reject) => {
+      let finished = false;
+      settle = (err) => {
+        if (finished) return;
+        finished = true;
+        stopped = true;
+        cancelAnimationFrame(raf);
+        if (this.activeSilence === silence) this.activeSilence = null;
+        try { gain.disconnect(); } catch { /* noop */ }
+        if (err) reject(err);
+        else resolve();
+      };
+    });
+
+    /** 从音频内部 from 秒处开始播 */
+    /** @param {number} from */
+    const startAt = (from) => {
+      if (stopped) return;
+      offset = Math.max(0, Math.min(from, total - 0.05));
+      const begin = ac.currentTime;
+      const end = begin + Math.max(0.06, total - offset);
+
+      const node = ac.createBufferSource();
+      node.buffer = buffer;
+      node.connect(gain);
+      node.onended = () => { if (!stopped && node === src) settle(); };
+
+      const g = gain.gain;
+      g.cancelScheduledValues(begin);
+      g.setValueAtTime(0, begin);
+      g.linearRampToValueAtTime(1, begin + FADE_IN);
+      g.setValueAtTime(1, Math.max(begin + FADE_IN, end - FADE_OUT));
+      g.linearRampToValueAtTime(0, end);
+
+      node.start(begin, offset);
+      node.stop(end + 0.02);
+      src = node;
+      startedAt = begin;
+      playing = true;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(tick);
+    };
+
+    return {
+      done,
+      pause: () => {
+        if (!playing) return;
+        offset = elapsed();
+        silence();
+      },
+      resume: () => {
+        if (stopped || playing) return;
+        const go = () => { if (!stopped) startAt(offset); };
+        // 首次播放时上下文可能还是 suspended，等它真的跑起来再排期
+        if (ac.state === 'suspended') ac.resume().then(go).catch(() => settle());
+        else go();
+      },
+      cancel: () => {
+        silence();
+        settle();
+      },
+    };
+  }
+
   stop() {
     if (this.currentAudio) {
       this.currentAudio.pause();
       this.currentAudio = null;
+    }
+    if (this.activeSilence) {
+      try { this.activeSilence(); } catch { /* noop */ }
+      this.activeSilence = null;
     }
   }
 
   dispose() {
     this.stop();
     this.memo.clear();
+    this.buffers.clear();
+    this.undecodable.clear();
+    if (this.ac) {
+      try { this.ac.close(); } catch { /* noop */ }
+      this.ac = null;
+    }
     if (this.ws) { try { this.ws.close(); } catch { /* noop */ } }
     this.ws = null;
   }

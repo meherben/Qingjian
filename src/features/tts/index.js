@@ -17,18 +17,16 @@
  *   定时     sleepUntil + 1s 心跳，到点 stop
  *   失败     连接/合成失败重试一次；仍失败就跳过该句并提示，不拖垮整段
  *   分句     队列由 queue.js 生成，跳过脚注/注释
- *   操作     上一句 / 后退 / 播放暂停 / 快进 / 下一句 / 语速
+ *   操作     上一段 / 后退一句 / 播放暂停 / 下一句 / 下一段 / 语速
  *   缓存     交给 ctx.ttsCache（IndexedDB + LRU），这里只负责转交
  */
 
 import { Disposable } from '../registry.js';
 import { CHANNELS } from '../../render/highlights.js';
-import { buildQueue, indexAtOffset, findResumeIndex } from './queue.js';
+import { buildQueue, indexAtOffset, findResumeIndex, blockTarget } from './queue.js';
 import { EdgeProvider, EDGE_VOICES } from './providers/edge.js';
 import { loadTtsPos, saveTtsPos, clearTtsPos } from '../../platform/db.js';
 
-/** 快进/后退一次跳几句 */
-const SEEK_STEP = 5;
 const SLEEP_CHOICES = [0, 5, 10, 15, 30, 60];
 
 export const ttsFeature = {
@@ -298,6 +296,27 @@ export const ttsFeature = {
     const seek = (delta) => {
       if (!running || queue.length === 0) return;
       const target = Math.min(queue.length - 1, Math.max(0, cursor + delta));
+      if (target === cursor) return;
+      pendingSeek = target;
+      paused = false;
+      if (currentHandle) {
+        try { currentHandle.cancel(); } catch { /* noop */ }
+      }
+      syncBar();
+    };
+
+    /**
+     * 按段落跳。段落边界由 queue.js 的 blockTarget 算，
+     * 这里只负责把结果交给播放循环（同样走 pendingSeek，不和 cursor++ 抢）。
+     * @param {number} delta
+     */
+    const seekBlock = (delta) => {
+      if (!running || queue.length === 0) return;
+      const target = blockTarget(queue, cursor, delta);
+      if (target < 0) {
+        setStatus(delta > 0 ? '已是本章最后一段' : '已是本章第一段');
+        return;
+      }
       if (target === cursor) return;
       pendingSeek = target;
       paused = false;
@@ -585,16 +604,16 @@ export const ttsFeature = {
             stop();
             break;
           case 'prev':
-            seek(-1);
+            seekBlock(-1);
             break;
           case 'next':
-            seek(1);
+            seekBlock(1);
             break;
           case 'back':
-            seek(-SEEK_STEP);
+            seek(-1);
             break;
           case 'fwd':
-            seek(SEEK_STEP);
+            seek(1);
             break;
           case 'resume':
             resumeSaved();

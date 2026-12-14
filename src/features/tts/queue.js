@@ -82,3 +82,38 @@ export function findResumeIndex(queue, pos) {
 
   return indexAtOffset(queue, pos.block, pos.start || 0);
 }
+
+/**
+ * 段落跳转的目标下标。
+ *
+ * 队列是一句一条，但每条都记着所属块号，所以"段落边界"就是块号变化的位置，
+ * 不需要另建索引。往前时先退回本段第一句再跨段，
+ * 这样在长段中间按"上一段"不会直接跳到上一段的开头、把本段前半截漏掉。
+ *
+ * @param {Array<{block:number}>} queue
+ * @param {number} cursor 当前句下标
+ * @param {number} delta +1 下一段，-1 上一段
+ * @returns {number} 目标下标；-1 表示已经是本章第一段 / 最后一段
+ */
+export function blockTarget(queue, cursor, delta) {
+  if (queue.length === 0) return -1;
+  const from = Math.min(queue.length - 1, Math.max(0, cursor));
+  const block = queue[from].block;
+
+  if (delta > 0) {
+    for (let i = from + 1; i < queue.length; i++) {
+      if (queue[i].block !== block) return i;
+    }
+    return -1;
+  }
+
+  let head = from;
+  while (head > 0 && queue[head - 1].block === block) head--;
+  // 已经在第一段中间：退回本段开头比"什么都别做"更有用
+  if (head === 0) return from > 0 ? 0 : -1;
+
+  const prev = queue[head - 1].block;
+  let target = head - 1;
+  while (target > 0 && queue[target - 1].block === prev) target--;
+  return target;
+}
