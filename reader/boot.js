@@ -351,10 +351,13 @@ el.back.addEventListener('click', async () => {
     const pageHeight = () => Math.max(180, el.scroller.clientHeight || (window.innerHeight - 76));
     const isPagedNow = isPaged;
 
-    /** 把当前阅读模式应用到章节视图 */
-    function applyCvLayout(cv) {
+    /** 把当前阅读模式应用到章节视图；preserve 时保留分页当前阅读块 */
+    function applyCvLayout(cv, preserve = false) {
       if (!cv) return;
-      cv.setPaged(isPagedNow(), settings.columns === 2 ? 2 : 1, pageHeight());
+      const paged = isPagedNow();
+      const cols = settings.columns === 2 ? 2 : 1;
+      if (preserve && paged && cv.paged) cv.relayoutPaged(cols, pageHeight());
+      else cv.setPaged(paged, cols, pageHeight());
     }
 
     // 首屏挂载前先把模式与估算高度定下来
@@ -659,15 +662,61 @@ el.back.addEventListener('click', async () => {
       /** 把当前阅读模式应用到全部已挂载章节，并刷新虚拟列表高度 */
       applyLayoutMode() {
         const paged = isPaged();
+        const wasPaged = document.documentElement.dataset.viewMode === 'paged';
+        const cur = virtualizer.currentIndex();
+
+        // 切换模式前记住每章当前阅读位置：分页用页首块，滚动用视口顶部可见块
+        const anchors = new Map();
+        if (wasPaged) {
+          for (const [i, cv] of mounted) anchors.set(i, cv.currentAnchorBlock());
+        } else {
+          const sr = el.scroller.getBoundingClientRect();
+          for (const [i, cv] of mounted) {
+            let best = null;
+            const blocks = cv.blocks;
+            for (let bi = 0; bi < blocks.length; bi++) {
+              const rects = blocks[bi].getClientRects();
+              for (let j = 0; j < rects.length; j++) {
+                const r = rects[j];
+                if (r.width <= 0 || r.height <= 0) continue;
+                if (r.bottom <= sr.top + 1 || r.top >= sr.bottom - 1) continue;
+                if (!best || r.top < best.top) best = { i: bi, top: r.top };
+                break;
+              }
+            }
+            anchors.set(i, best ? best.i : 0);
+          }
+        }
+
         document.documentElement.dataset.viewMode = paged ? 'paged' : 'scroll';
         el.scroller.classList.toggle('paged', paged);
         virtualizer.opts.estimate = paged ? pageHeight() : 900;
-        const cur = virtualizer.currentIndex();
-        for (const [, cv] of mounted) applyCvLayout(cv);
+        const samePaged = wasPaged && paged;
+        for (const [, cv] of mounted) applyCvLayout(cv, samePaged);
         virtualizer.invalidateHeights();
         requestAnimationFrame(() => {
           virtualizer.remeasure();
-          virtualizer.scrollToIndex(cur);
+          if (paged) {
+            if (!samePaged) {
+              for (const [i, cv] of mounted) cv.revealBlock(anchors.get(i) || 0);
+            }
+            virtualizer.scrollToIndex(cur);
+          } else {
+            const cv = mounted.get(cur);
+            const anchor = anchors.get(cur);
+            if (cv && anchor != null) {
+              const blk = cv.blocks[anchor];
+              let off = 0;
+              if (blk) {
+                const rects = blk.getClientRects();
+                const r = rects && rects.length ? rects[0] : blk.getBoundingClientRect();
+                off = Math.max(0, r.top - cv.host.getBoundingClientRect().top);
+              }
+              el.scroller.scrollTop = (virtualizer.offsets[cur] || 0) + off;
+            } else {
+              virtualizer.scrollToIndex(cur);
+            }
+          }
           updateChrome();
           events.emit('view:scroll', cur);
         });
@@ -705,7 +754,9 @@ el.back.addEventListener('click', async () => {
         /** 按文本锚点落一次位，锚点已失效返回 false */
         const place = () => {
           const pos = resolveAnchor(anchor, cv.blockTexts());
-          const range = cv.rangeAt(pos.block, pos.offset, 0) || cv.rangeAt(pos.block, pos.offset, 1);
+          // 优先取 1 个字符的非空 Range；超长段落跨页时，折叠 Range 的位置在某些排版下不可靠，
+          // 而且锚点偏移落在页中时，非空 Range 能准确给出所在栏/页。
+          const range = cv.rangeAt(pos.block, pos.offset, 1) || cv.rangeAt(pos.block, pos.offset, 0);
           if (!range) return false;
           if (isPaged()) {
             cv.revealRange(range);
@@ -760,14 +811,15 @@ el.back.addEventListener('click', async () => {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         if (isPaged()) {
-          const pages = new Map();
-          for (const [i, cv] of mounted) pages.set(i, cv.currentPage());
-          for (const [i, cv] of mounted) {
-            applyCvLayout(cv);
-            if (pages.has(i)) cv.gotoPage(pages.get(i));
+          for (const [, cv] of mounted) {
+            if (cv.paged) applyCvLayout(cv, true);
           }
         }
         view.invalidateHeights();
+        requestAnimationFrame(() => {
+          updateChrome();
+          events.emit('view:scroll', virtualizer.currentIndex());
+        });
       }, 150);
     });
 
@@ -794,8 +846,10 @@ el.back.addEventListener('click', async () => {
       // 估计高度，按估计值算出的绝对位置会差出好几章——目录跳转后被弹回原处就是这么来的。
       // 保持像素位置最多让正文错半行，比整章跳走好得多。
       panelTimer = setTimeout(() => {
-        if (isPaged()) for (const [, cv] of mounted) applyCvLayout(cv);
+        if (isPaged()) for (const [, cv] of mounted) applyCvLayout(cv, true);
         virtualizer.remeasure();
+        updateChrome();
+        events.emit('view:scroll', virtualizer.currentIndex());
       }, 260);
     };
 
@@ -844,9 +898,29 @@ el.back.addEventListener('click', async () => {
     const stopCacheWatch = settingsApi.subscribe((patch) => {
       if ('ttsCacheMB' in patch) ttsCache.setBudget((patch.ttsCacheMB || 64) * 1024 * 1024);
     });
-    // 阅读模式 / 分栏变化时重建分页布局
+    // 阅读模式 / 分栏变化时重建分页布局；分页模式下字体、页边距等排版变化也要重排，
+    // 否则 stage 宽度/页数还是旧值，当前页会错位。
+    const PAGE_REFLOW_KEYS = new Set(['fontSize', 'lineHeight', 'fontFamily', 'customFont', 'fontWeight', 'letterSpacing', 'paragraphGap', 'indent', 'maxWidth', 'pageMargin']);
+    let relayoutRaf = 0;
     const stopLayoutWatch = settingsApi.subscribe((patch) => {
-      if ('viewMode' in patch || 'columns' in patch) view.applyLayoutMode();
+      if ('viewMode' in patch || 'columns' in patch) {
+        if (relayoutRaf) { cancelAnimationFrame(relayoutRaf); relayoutRaf = 0; }
+        view.applyLayoutMode();
+        return;
+      }
+      if (isPaged() && Object.keys(patch).some((k) => PAGE_REFLOW_KEYS.has(k))) {
+        if (relayoutRaf) return;
+        relayoutRaf = requestAnimationFrame(() => {
+          relayoutRaf = 0;
+          if (!isPaged()) return;
+          for (const [, cv] of mounted) {
+            if (cv.paged) applyCvLayout(cv, true);
+          }
+          virtualizer.remeasure();
+          updateChrome();
+          events.emit('view:scroll', virtualizer.currentIndex());
+        });
+      }
     });
 
     const registry = new Registry(ctx)

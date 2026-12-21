@@ -24,21 +24,37 @@ function capture(ctx) {
   // 分页模式：章节内容是横向滚动的多栏，caretRangeFromPoint 在页边距/视口角落不可靠，
   // 直接找当前页最左上方可见的正文块作为锚点；页码比例另存，锚点失效时按页恢复。
   if (cv.paged) {
-    const sr = cv.stage.getBoundingClientRect();
+    // 按分页内容坐标系找当前页最前面的块；不能看整个块的包围盒，
+    // 跨栏的长段落包围盒会横跨多页，必须逐个检查 getClientRects 的片段。
+    const m = cv._pageMetrics ? cv._pageMetrics() : null;
+    const page = cv.currentPage();
+    const step = m ? m.step : (cv.stage.clientWidth || 1);
+    const w = m ? m.w : (cv.stage.clientWidth || 1);
+    const colW = m ? m.colW : w;
+    const gap = m ? m.gap : 0;
+    const pageLeft = page * step;
+    const cr = cv.content.getBoundingClientRect();
     const blocks = cv.blocks;
     let best = null;
     for (let i = 0; i < blocks.length; i++) {
-      const r = blocks[i].getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (r.right <= sr.left + 1 || r.left >= sr.right - 1) continue;
-      if (r.bottom <= sr.top + 1 || r.top >= sr.bottom - 1) continue;
-      if (!best || r.top < best.top - 1 || (Math.abs(r.top - best.top) <= 1 && r.left < best.left)) {
-        best = { i, top: r.top, left: r.left };
+      const rects = blocks[i].getClientRects();
+      for (let j = 0; j < rects.length; j++) {
+        const r = rects[j];
+        if (r.width <= 0 || r.height <= 0) continue;
+        const x = r.left - cr.left;
+        // 只看片段起点：上一页末栏的块右边缘正好落在 pageLeft，按重叠判断会误选上一页。
+        if (x < pageLeft - 1 || x >= pageLeft + w - 1) continue;
+        const y = r.top - cr.top;
+        if (y + r.height < -1 || y > (m ? (cv.stage.clientHeight || 1) : (r.height + 1))) continue;
+        const col = Math.floor(Math.max(0, x + 1) / Math.max(1, colW + gap));
+        const key = col * 1e6 + y;
+        if (!best || key < best.key) best = { i, key };
       }
     }
     if (best) {
       const text = blocks[best.i].textContent || '';
-      return { chapterIndex, ratio, anchor: makeAnchor(chapterIndex, best.i, 0, text, ratio) };
+      const offset = cv.offsetAtPage ? cv.offsetAtPage(best.i, page) : 0;
+      return { chapterIndex, ratio, anchor: makeAnchor(chapterIndex, best.i, offset, text, ratio) };
     }
     return { chapterIndex, ratio, anchor: null };
   }
