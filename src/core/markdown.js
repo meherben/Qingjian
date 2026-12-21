@@ -55,30 +55,85 @@ function inline(text) {
   s = s.replace(/(`+)([\s\S]*?)\1/g, (_, __, code) =>
     hold('<code>' + esc(code.replace(/^ ([\s\S]*) $/, '$1')) + '</code>'));
 
-  // 3. 剩下的文本整体转义。之后的正则只认 ASCII 标记，不会被内容里的 < > 干扰
+  // 3. 图片与链接：在整体转义之前解析，才能正确处理 title 和 URL 中的括号
+  const unsafeUrl = (url) => /^\s*(?:javascript|vbscript|data:text\/html)/i.test(url);
+  const parseDest = (src, pos) => {
+    let i = pos;
+    while (i < src.length && /\s/.test(src[i])) i++;
+    let url = '';
+    if (src[i] === '<') {
+      const close = src.indexOf('>', i + 1);
+      if (close < 0) return null;
+      url = src.slice(i + 1, close);
+      i = close + 1;
+    } else {
+      let depth = 0;
+      while (i < src.length) {
+        const ch = src[i];
+        if (/\s/.test(ch)) break;
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          if (depth === 0) break;
+          depth--;
+        }
+        url += ch;
+        i++;
+      }
+    }
+    while (i < src.length && /\s/.test(src[i])) i++;
+    let title = '';
+    if (src[i] === '"' || src[i] === "'") {
+      const quote = src[i++];
+      const close = src.indexOf(quote, i);
+      if (close < 0) return null;
+      title = src.slice(i, close);
+      i = close + 1;
+      while (i < src.length && /\s/.test(src[i])) i++;
+    }
+    if (src[i] !== ')') return null;
+    return { url, title, end: i + 1 };
+  };
+
+  {
+    const re = /(!?)\[([^\]]*)\]\(/g;
+    let out = '';
+    let last = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const parsed = parseDest(s, re.lastIndex);
+      if (!parsed) continue;
+      const isImage = m[1] === '!';
+      const label = m[2];
+      const html = isImage
+        ? (unsafeUrl(parsed.url)
+          ? esc(label)
+          : '<img src="' + esc(parsed.url) + '" alt="' + esc(label) + '"'
+            + (parsed.title ? ' title="' + esc(parsed.title) + '"' : '') + '>')
+        : (unsafeUrl(parsed.url)
+          ? esc(label)
+          : (() => {
+            const external = /^[a-z][a-z0-9+.-]*:/i.test(parsed.url);
+            return '<a href="' + esc(parsed.url) + '"'
+              + (parsed.title ? ' title="' + esc(parsed.title) + '"' : '')
+              + (external ? ' target="_blank" rel="noreferrer"' : '')
+              + '>' + esc(label) + '</a>';
+          })());
+      out += s.slice(last, m.index) + hold(html);
+      last = parsed.end;
+      re.lastIndex = parsed.end;
+    }
+    out += s.slice(last);
+    s = out;
+  }
+
+  // 4. 剩下的文本整体转义，占位符不受影响
   s = esc(s);
 
-  // 4. 图片要排在链接前面，否则 ![alt](src) 会被链接规则先咬掉一部分
-  s = s.replace(/!\[([^\]]*)\]\(\s*(<?[^)\s>]+>?)(?:\s+"([^"]*)")?\s*\)/g, (_, alt, rawSrc, title) => {
-    const src = rawSrc.replace(/^<|>$/g, '');
-    if (/^\s*javascript:/i.test(src)) return hold(alt);
-    return hold('<img src="' + src + '" alt="' + alt + '"' + (title ? ' title="' + title + '"' : '') + '>');
-  });
-
-  // 5. 链接。带协议的补 target，站内相对链接保持原样（由渲染层决定怎么处理）
-  s = s.replace(/\[([^\]]*)\]\(\s*(<?[^)\s>]+>?)(?:\s+"([^"]*)")?\s*\)/g, (_, label, rawHref, title) => {
-    const href = rawHref.replace(/^<|>$/g, '');
-    if (/^\s*javascript:/i.test(href)) return hold(label);
-    const external = /^[a-z][a-z0-9+.-]*:/i.test(href);
-    return hold('<a href="' + href + '"' + (title ? ' title="' + title + '"' : '') +
-      (external ? ' target="_blank" rel="noreferrer"' : '') + '>' + label + '</a>');
-  });
-
-  // 6. 自动链接。此时 < > 已经是实体，所以匹配 &lt; &gt;
+  // 5. 自动链接。此时 < > 已经是实体，所以匹配 &lt; &gt;
   s = s.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, url) =>
     hold('<a href="' + url + '" target="_blank" rel="noreferrer">' + url + '</a>'));
 
-  // 7. 强调。先三连再双连，单星号要求两侧不是字母，避免 2*3*4 被当成斜体
+  // 6. 强调。先三连再双连，单星号要求两侧不是字母，避免 2*3*4 被当成斜体
   s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?=[^*\w]|$)/g, '$1<em>$2</em>');
@@ -87,7 +142,7 @@ function inline(text) {
   s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   s = s.replace(/==([^=]+)==/g, '<mark>$1</mark>');
 
-  // 8. 还原占位符。占位符里不含新的占位符，所以一遍就够
+  // 7. 还原占位符。占位符里不含新的占位符，所以一遍就够
   return s.replace(/\u0001(\d+)\u0001/g, (_, i) => held[Number(i)]);
 }
 
@@ -96,7 +151,7 @@ function inline(text) {
  * @param {string} line
  */
 function heading(line) {
-  const m = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/.exec(line);
+  const m = /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/.exec(line);
   if (!m) return null;
   const text = m[2].trim();
   return text ? { level: m[1].length, text } : null;
@@ -331,8 +386,9 @@ export function mdToHtml(src) {
  * @returns {{meta:any, body:string}}
  */
 export function splitFrontMatter(text) {
-  const m = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
-  if (!m) return { meta: {}, body: text };
+  const src = String(text).replace(/\r\n?/g, '\n');
+  const m = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(src);
+  if (!m) return { meta: {}, body: src };
 
   /** @type {any} */
   const meta = {};
@@ -347,7 +403,7 @@ export function splitFrontMatter(text) {
     else if (key === 'language' || key === 'lang') meta.language = value;
     else if (key === 'date') meta.date = value;
   }
-  return { meta, body: text.slice(m[0].length) };
+  return { meta, body: src.slice(m[0].length) };
 }
 
 /**
@@ -365,11 +421,26 @@ export function splitMarkdownChapters(text) {
   // 代码围栏里的 # 只是注释，不是标题
   /** @type {Array<{level:number, text:string, line:number}>} */
   const heads = [];
-  let fence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (isFence(line)) { fence = !fence; continue; }
-    if (fence) continue;
+    const fm = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fm) {
+      const ch = fm[1][0];
+      const len = fm[1].length;
+      if (!fenceChar) {
+        fenceChar = ch;
+        fenceLen = len;
+        continue;
+      }
+      if (ch === fenceChar && len >= fenceLen && /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(line)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceChar) continue;
     const h = heading(line);
     if (h) heads.push({ level: h.level, text: h.text, line: i });
   }

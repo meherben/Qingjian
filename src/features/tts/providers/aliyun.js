@@ -141,14 +141,18 @@ export class AliyunProvider extends HttpTtsProvider {
     if (!c.appKey) throw new Error('请先在设置中填写阿里云 AppKey');
 
     const speechRate = Math.round(Math.max(-500, Math.min(500, (Number(opts.rate) || 0) * 500)));
+    const volRaw = Number(opts.volume);
+    const volume = Number.isFinite(volRaw) ? Math.min(2, Math.max(0, volRaw)) : 1;
+    const pitchRaw = Number(opts.pitch);
+    const pitch = Number.isFinite(pitchRaw) ? Math.min(12, Math.max(-12, pitchRaw)) : 0;
     const baseParams = {
       appkey: c.appKey,
       text,
       format: 'mp3',
       sample_rate: '16000',
-      volume: '50',
+      volume: String(Math.round(volume * 50)),
       speech_rate: String(speechRate),
-      pitch_rate: '0',
+      pitch_rate: String(Math.round(pitch * 40)),
       voice: opts.voice,
     };
 

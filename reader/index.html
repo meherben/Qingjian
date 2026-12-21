@@ -46,6 +46,15 @@
             </button>
           </div>
         </div>
+        <div class="search-options">
+          <button id="search-case" class="sp-toggle" type="button" title="区分大小写" aria-pressed="false">Aa</button>
+          <button id="search-regex" class="sp-toggle" type="button" title="正则表达式" aria-pressed="false">.*</button>
+          <button id="search-word" class="sp-toggle" type="button" title="全词匹配" aria-pressed="false">词</button>
+          <select id="search-scope" class="sp-scope" title="搜索范围" aria-label="搜索范围">
+            <option value="">全书</option>
+          </select>
+        </div>
+        <div id="search-history" class="search-history" hidden></div>
         <div id="search-results" class="search-results"></div>
       </div>
     </header>
@@ -117,6 +126,7 @@
         <label class="tts-field"><span>语速</span><select id="tts-rate"></select></label>
         <label class="tts-field"><span>音色</span><select id="tts-voice"></select></label>
         <label class="tts-field"><span>定时</span><select id="tts-sleep"></select></label>
+        <button class="tts-export" data-act="export" type="button" title="导出本章音频与时间戳（WAV + JSON）">导出</button>
         <button class="tts-ico" data-act="close" title="收起控制条">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
         </button>

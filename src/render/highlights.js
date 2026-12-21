@@ -74,6 +74,11 @@ export const HIGHLIGHT_CSS = `
   background-color: var(--r-hl-note, rgba(120, 200, 120, 0.35));
   color: inherit;
 }
+::highlight(r-note-yellow) { background-color: rgba(255, 214, 70, 0.48); color: inherit; }
+::highlight(r-note-green) { background-color: rgba(110, 200, 120, 0.40); color: inherit; }
+::highlight(r-note-blue) { background-color: rgba(100, 170, 255, 0.40); color: inherit; }
+::highlight(r-note-pink) { background-color: rgba(255, 130, 170, 0.40); color: inherit; }
+::highlight(r-note-purple) { background-color: rgba(180, 140, 255, 0.40); color: inherit; }
 `;
 
 export const CHANNELS = {
@@ -82,4 +87,18 @@ export const CHANNELS = {
   SEARCH: 'r-search',
   SEARCH_CURRENT: 'r-search-current',
   NOTE: 'r-note',
+  NOTE_YELLOW: 'r-note-yellow',
+  NOTE_GREEN: 'r-note-green',
+  NOTE_BLUE: 'r-note-blue',
+  NOTE_PINK: 'r-note-pink',
+  NOTE_PURPLE: 'r-note-purple',
+};
+
+/** 标注颜色 ID 与对应高亮通道 */
+export const NOTE_COLORS = {
+  yellow: { label: '黄', channel: 'r-note-yellow', css: 'rgba(255, 214, 70, 0.48)' },
+  green: { label: '绿', channel: 'r-note-green', css: 'rgba(110, 200, 120, 0.40)' },
+  blue: { label: '蓝', channel: 'r-note-blue', css: 'rgba(100, 170, 255, 0.40)' },
+  pink: { label: '粉', channel: 'r-note-pink', css: 'rgba(255, 130, 170, 0.40)' },
+  purple: { label: '紫', channel: 'r-note-purple', css: 'rgba(180, 140, 255, 0.40)' },
 };

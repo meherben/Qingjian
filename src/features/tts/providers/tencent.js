@@ -109,11 +109,13 @@ export class TencentProvider extends HttpTtsProvider {
     const voiceType = parseInt(String(opts.voice), 10);
     if (!Number.isFinite(voiceType)) throw new Error('腾讯云音色 ID 必须是数字：' + opts.voice);
 
+    const volRaw = Number(opts.volume);
+    const volume = Number.isFinite(volRaw) ? Math.min(2, Math.max(0, volRaw)) : 1;
     const timestamp = Math.floor(Date.now() / 1000);
     const payload = JSON.stringify({
       Text: text,
       SessionId: uuid(),
-      Volume: 0,
+      Volume: Math.max(-10, Math.min(10, Math.round((volume - 1) * 10))),
       Speed: tencentSpeed(opts.rate),
       VoiceType: voiceType,
       Codec: 'mp3',

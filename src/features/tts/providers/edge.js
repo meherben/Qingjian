@@ -201,8 +201,15 @@ export class EdgeProvider extends HttpTtsProvider {
     const rid = uuid();
     const ratePct = Math.round((opts.rate || 0) * 100);
     const rateStr = (ratePct >= 0 ? '+' : '') + ratePct + '%';
+    const volRaw = Number(opts.volume);
+    const vol = Number.isFinite(volRaw) ? Math.min(2, Math.max(0, volRaw)) : 1;
+    const volPct = Math.round((vol - 1) * 100);
+    const volStr = (volPct >= 0 ? '+' : '') + volPct + '%';
+    const pitchRaw = Number(opts.pitch);
+    const pitchHz = Math.round((Number.isFinite(pitchRaw) ? Math.min(12, Math.max(-12, pitchRaw)) : 0) * 10);
+    const pitchStr = (pitchHz >= 0 ? '+' : '') + pitchHz + 'Hz';
     const ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>"
-      + "<voice name='" + opts.voice + "'><prosody pitch='+0Hz' rate='" + rateStr + "' volume='+0%'>"
+      + "<voice name='" + opts.voice + "'><prosody pitch='" + pitchStr + "' rate='" + rateStr + "' volume='" + volStr + "'>"
       + escapeXml(text)
       + '</prosody></voice></speak>';
 
@@ -212,7 +219,9 @@ export class EdgeProvider extends HttpTtsProvider {
       + 'Path:ssml\r\n\r\n' + ssml;
 
     let timer = 0;
+    let rejectReq = null;
     const promise = new Promise((resolve, reject) => {
+      rejectReq = reject;
       timer = setTimeout(() => {
         this.pending.delete(rid);
         reject(new Error('朗读合成超时'));
@@ -224,10 +233,8 @@ export class EdgeProvider extends HttpTtsProvider {
       this.ws.send(frame);
     } catch (err) {
       clearTimeout(timer);
-      const req = this.pending.get(rid);
       this.pending.delete(rid);
-      if (req) req.reject(err);
-      throw err;
+      rejectReq(err);
     }
     return promise;
   }

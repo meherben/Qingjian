@@ -9,7 +9,26 @@
 <body>
   <header class="topbar">
     <div class="brand">青简</div>
-    <div class="top-actions">
+    <div class="top-tools">
+      <input id="lib-search" class="lib-input" type="search" placeholder="搜索书名、作者、分组、标签" autocomplete="off" spellcheck="false" aria-label="搜索书架">
+      <select id="lib-filter" class="lib-select" title="筛选" aria-label="筛选">
+        <option value="all">全部</option>
+        <option value="fav">收藏</option>
+        <option value="unread">未读</option>
+        <option value="reading">在读</option>
+        <option value="done">已读</option>
+      </select>
+      <select id="lib-group" class="lib-select" title="分组" aria-label="分组">
+        <option value="__all__">全部分组</option>
+      </select>
+      <select id="lib-sort" class="lib-select" title="排序" aria-label="排序">
+        <option value="recent">最近阅读</option>
+        <option value="added">导入时间</option>
+        <option value="title">书名</option>
+        <option value="author">作者</option>
+        <option value="progress">阅读进度</option>
+      </select>
+      <button id="batch-toggle" class="btn" type="button">批量管理</button>
       <label class="btn primary">
         导入书籍
         <input type="file" id="file-input" accept=".epub,application/epub+zip,.md,.markdown,text/markdown" multiple hidden>
@@ -22,8 +41,20 @@
       <div class="empty-title">书架是空的</div>
       <div class="empty-sub">把 EPUB 或 Markdown（.md）文件拖进来，或者点右上角「导入书籍」</div>
     </div>
+    <div id="no-match" class="empty hidden">
+      <div class="empty-title">没有匹配的书</div>
+      <div class="empty-sub">换个关键词，或调整筛选与分组</div>
+    </div>
     <div id="grid" class="grid"></div>
   </main>
+
+  <div id="batch-bar" class="batch-bar hidden">
+    <span id="batch-count">已选 0 本</span>
+    <button id="batch-select-all" class="btn" type="button">全选当前</button>
+    <button id="batch-clear" class="btn" type="button">清空选择</button>
+    <button id="batch-delete" class="btn danger" type="button">删除所选</button>
+    <button id="batch-done" class="btn primary" type="button">完成</button>
+  </div>
 
   <div id="drop-hint" class="drop-hint hidden">松手即可导入</div>
   <div id="toast" class="toast hidden"></div>

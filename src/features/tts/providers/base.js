@@ -5,7 +5,7 @@
  * 缓存、预取、解码、Web Audio 播放与首尾淡入淡出都在这里，
  * 这样换云服务不需要重写播放链路。
  */
-import { cacheKey } from '../cache.js';
+import { cacheKey, ttsExtras } from '../cache.js';
 
 const FADE_IN = 0.012;
 const FADE_OUT = 0.035;
@@ -46,7 +46,7 @@ export class HttpTtsProvider {
    * @param {{voice:string, rate:number}} opts
    */
   synthesize(text, opts) {
-    const key = cacheKey(this.id, opts.voice, opts.rate, text);
+    const key = cacheKey(this.id, opts.voice, opts.rate, text, ttsExtras(opts));
     const hit = this.memo.get(key);
     if (hit) return hit;
 
@@ -85,14 +85,14 @@ export class HttpTtsProvider {
   /**
    * 设置面板的“测试”按钮：用当前凭据和音色真实合成一句短文本。
    * 不走缓存、不播放，只验证服务是否可用并返回音频大小。
-   * @param {{voice?:string, rate?:number, text?:string}} [opts]
+   * @param {{voice?:string, rate?:number, text?:string, volume?:number, pitch?:number}} [opts]
    */
   async test(opts = {}) {
     await this.validate();
     const voice = opts.voice || (this.voices[0] && this.voices[0].id);
     if (!voice) throw new Error('没有可用音色');
     const text = opts.text || '你好，这是青简朗读测试。';
-    const result = await this._request(text, { voice, rate: Number(opts.rate) || 0 });
+    const result = await this._request(text, { voice, rate: Number(opts.rate) || 0, volume: opts.volume == null ? 1 : Number(opts.volume), pitch: opts.pitch == null ? 0 : Number(opts.pitch) });
     if (!result || !result.blob || !result.blob.size) throw new Error('朗读测试返回空音频');
     return result;
   }
@@ -109,7 +109,7 @@ export class HttpTtsProvider {
 
     // 优先 Web Audio：只有这条路上才做得了首尾淡入淡出。
     // 解码失败（极少数畸形 mp3）就退回 <audio>，功能不受影响。
-    const buffer = await this._decode(blob, cacheKey(this.id, opts.voice, opts.rate || 0, text));
+    const buffer = await this._decode(blob, cacheKey(this.id, opts.voice, opts.rate || 0, text, ttsExtras(opts)));
     if (buffer) return this._playBuffer(buffer, text, opts, boundaries);
     return this._playElement(blob, text, opts, boundaries);
   }

@@ -27,6 +27,11 @@ export const shortcutsFeature = {
 
     /** @param {number} dir */
     const page = (dir) => {
+      if (ctx.settings.get().viewMode === 'paged' && typeof ctx.view.nextPage === 'function') {
+        if (dir > 0) ctx.view.nextPage();
+        else ctx.view.prevPage();
+        return;
+      }
       const s = ctx.view.scroller;
       s.scrollBy({ top: s.clientHeight * PAGE_RATIO * dir, behavior: 'smooth' });
     };
@@ -89,6 +94,19 @@ export const shortcutsFeature = {
         case 's':
           ev.preventDefault();
           ctx.ui.togglePanel('settings');
+          break;
+        case 'n':
+          ev.preventDefault();
+          if (ctx.notes) ctx.notes.toggle();
+          else ctx.ui.togglePanel('notes');
+          break;
+        case 'Home':
+          ev.preventDefault();
+          if (ctx.settings.get().viewMode === 'paged' && typeof ctx.view.nextPage === 'function') {
+            ctx.view.gotoChapterPage(0, 0);
+          } else {
+            ctx.view.goto(0);
+          }
           break;
         case 't':
           ev.preventDefault();

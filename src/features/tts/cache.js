@@ -53,8 +53,18 @@ function hashText(s) {
  * @param {number} rate
  * @param {string} text
  */
-export function cacheKey(provider, voice, rate, text) {
-  return provider + '|' + voice + '|' + Math.round((rate || 0) * 100) + '|' + text.length + '|' + hashText(text);
+export function cacheKey(provider, voice, rate, text, extras = '') {
+  return provider + '|' + voice + '|' + Math.round((rate || 0) * 100) + '|' + text.length + '|' + hashText(text) + (extras ? '|' + extras : '');
+}
+
+/** 音量/音高非默认时编入缓存键，避免不同音质参数误命中 */
+export function ttsExtras(opts) {
+  const v = Number(opts && opts.volume);
+  const p = Number(opts && opts.pitch);
+  const hasV = Number.isFinite(v) && Math.abs(v - 1) > 0.001;
+  const hasP = Number.isFinite(p) && Math.abs(p) > 0.001;
+  if (!hasV && !hasP) return '';
+  return 'v' + (Number.isFinite(v) ? v.toFixed(2) : '1') + 'p' + (Number.isFinite(p) ? p.toFixed(1) : '0');
 }
 
 export class TtsCache {

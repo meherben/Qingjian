@@ -43,6 +43,16 @@ export class Virtualizer {
     scroller.addEventListener('scroll', this._onScroll, { passive: true });
     this._resizeObserver = new ResizeObserver(() => this._schedule());
     this._resizeObserver.observe(scroller);
+    // 已挂载章节内容高度变化（图片加载、块级 content-visibility 换出真实高度、
+    // 分页容器重排）时补量一次，避免虚拟列表偏移量过时。
+    /** @type {WeakMap<Element, number>} */
+    this._nodeIndex = new WeakMap();
+    this._contentObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const idx = this._nodeIndex.get(entry.target);
+        if (idx != null) this._measure(idx, true);
+      }
+    });
   }
 
   /** @param {number} count */
@@ -92,6 +102,8 @@ export class Virtualizer {
     if (!it) return;
     it.el.replaceChildren(node);
     it.mounted = true;
+    this._nodeIndex.set(node, index);
+    this._contentObserver.observe(node);
     // 下一帧测量，此时布局已完成
     requestAnimationFrame(() => {
       if (!it.mounted) return;
@@ -105,6 +117,8 @@ export class Virtualizer {
     if (!it) return;
     // 卸载前先量一次，保证占位高度是真实的
     this._measure(index, true);
+    const child = it.el.firstElementChild;
+    if (child) { try { this._contentObserver.unobserve(child); } catch { /* noop */ } }
     it.el.replaceChildren();
     it.mounted = false;
     this._applyOne(index);
@@ -268,6 +282,7 @@ export class Virtualizer {
   destroy() {
     this.scroller.removeEventListener('scroll', this._onScroll);
     this._resizeObserver.disconnect();
+    if (this._contentObserver) this._contentObserver.disconnect();
     if (this._raf) cancelAnimationFrame(this._raf);
     this.container.remove();
     this.items = [];

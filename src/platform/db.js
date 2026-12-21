@@ -121,19 +121,40 @@ export async function listBooks() {
  * @param {{id:string, buffer:ArrayBuffer, meta:any, cover?:Blob|null}} param
  */
 export async function saveBook({ id, buffer, meta, cover = null }) {
+  const old = await get('books', id).catch(() => null);
   await put('files', { id, buffer });
   await put('books', {
+    ...(old || {}),
     id,
     title: meta.title,
     creator: meta.creator,
     language: meta.language,
     chapterCount: meta.chapterCount || 0,
     size: buffer.byteLength,
-    cover,
-    addedAt: Date.now(),
-    lastOpenedAt: 0,
+    cover: cover || (old && old.cover) || null,
+    addedAt: (old && old.addedAt) || Date.now(),
+    lastOpenedAt: (old && old.lastOpenedAt) || 0,
+    favorite: !!(old && old.favorite),
+    read: !!(old && old.read),
+    group: (old && old.group) || '',
+    tags: Array.isArray(old && old.tags) ? old.tags : [],
   });
 }
+
+/** 局部更新书籍元数据（收藏、分组、标签、读完标记等） */
+export async function updateBook(id, patch) {
+  const rec = await get('books', id);
+  if (!rec) return null;
+  Object.assign(rec, patch || {});
+  await put('books', rec);
+  return rec;
+}
+
+// ── 标注与笔记 ──────────────────────────────────────────
+
+export const listAnnotations = (bookId) => allByIndex('annotations', 'bookId', bookId);
+export const saveAnnotation = (rec) => put('annotations', rec);
+export const deleteAnnotation = (id) => del('annotations', id);
 
 /**
  * @param {string} id

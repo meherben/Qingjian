@@ -11,7 +11,7 @@ import { PROVIDERS } from './tts/providers/index.js';
 import { ALIYUN_ENDPOINTS } from './tts/providers/aliyun.js';
 
 /** 这些项一变，已测的章节高度就全部作废 */
-const HEIGHT_AFFECTING = new Set(['fontSize', 'lineHeight', 'fontFamily', 'paragraphGap', 'indent', 'maxWidth']);
+const HEIGHT_AFFECTING = new Set(['fontSize', 'lineHeight', 'fontFamily', 'customFont', 'fontWeight', 'letterSpacing', 'paragraphGap', 'indent', 'maxWidth', 'pageMargin', 'columns']);
 
 /** 缓存占用刷新的防抖句柄，跨渲染保留 */
 let cacheRefreshTimer = 0;
@@ -48,9 +48,15 @@ export const settingsFeature = {
         const btn = document.createElement('button');
         btn.className = 'theme-swatch' + (s.theme === key ? ' active' : '');
         btn.title = theme.name;
-        btn.style.background = theme.bg;
-        btn.style.color = theme.text;
-        btn.style.borderColor = theme.border;
+        if (key === 'auto') {
+          btn.style.background = 'linear-gradient(135deg, #ffffff 50%, #121212 50%)';
+          btn.style.color = '#888';
+          btn.style.borderColor = '#bdbdbd';
+        } else {
+          btn.style.background = theme.bg;
+          btn.style.color = theme.text;
+          btn.style.borderColor = theme.border;
+        }
         btn.textContent = theme.name;
         btn.addEventListener('click', () => {
           ctx.settings.set({ theme: key });
@@ -86,6 +92,24 @@ export const settingsFeature = {
         onInput: (v) => ctx.settings.set({ indent: v }),
       }));
 
+      const paraGroup = group('段间距');
+      paraGroup.appendChild(slider({
+        min: 0, max: 2.2, step: 0.05, value: s.paragraphGap, suffix: ' 字',
+        onInput: (v) => ctx.settings.set({ paragraphGap: v }),
+      }));
+
+      const spacingGroup = group('字间距');
+      spacingGroup.appendChild(slider({
+        min: 0, max: 3, step: 0.05, value: s.letterSpacing || 0, suffix: 'px',
+        onInput: (v) => ctx.settings.set({ letterSpacing: v }),
+      }));
+
+      const marginGroup = group('页边距');
+      marginGroup.appendChild(slider({
+        min: 8, max: 120, step: 4, value: s.pageMargin == null ? 28 : s.pageMargin, suffix: 'px',
+        onInput: (v) => ctx.settings.set({ pageMargin: v }),
+      }));
+
       // 字体
       const fontGroup = group('字体');
       const fontRow = document.createElement('div');
@@ -103,10 +127,84 @@ export const settingsFeature = {
       }
       fontGroup.appendChild(fontRow);
 
+      const weightRow = document.createElement('div');
+      weightRow.className = 'seg-row';
+      weightRow.style.marginTop = '8px';
+      for (const [w, label] of [[400, '常规'], [500, '中等'], [600, '偏粗']]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'seg' + (Number(s.fontWeight || 400) === w ? ' active' : '');
+        b.textContent = label;
+        b.addEventListener('click', () => {
+          ctx.settings.set({ fontWeight: w });
+          for (const el of weightRow.children) el.classList.remove('active');
+          b.classList.add('active');
+        });
+        weightRow.appendChild(b);
+      }
+      fontGroup.appendChild(weightRow);
+
+      const customFontField = document.createElement('label');
+      customFontField.className = 'setting-field';
+      customFontField.style.marginTop = '9px';
+      const cfSpan = document.createElement('span');
+      cfSpan.textContent = '自定义字体族（CSS font-family，可留空）';
+      const cfInput = document.createElement('input');
+      cfInput.type = 'text';
+      cfInput.value = s.customFont || '';
+      cfInput.placeholder = '例如 "LXGW WenKai", "Noto Serif SC", serif';
+      cfInput.autocomplete = 'off';
+      cfInput.spellcheck = false;
+      cfInput.addEventListener('change', () => ctx.settings.set({ customFont: cfInput.value.trim() }));
+      customFontField.append(cfSpan, cfInput);
+      fontGroup.appendChild(customFontField);
+
+      // ── 阅读模式 ──
+      const modeGroup = group('阅读模式');
+      const modeRow = document.createElement('div');
+      modeRow.className = 'seg-row';
+      for (const [key, label] of [['scroll', '连续滚动'], ['paged', '分页']]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'seg' + ((s.viewMode || 'scroll') === key ? ' active' : '');
+        b.textContent = label;
+        b.addEventListener('click', () => {
+          ctx.settings.set({ viewMode: key });
+          for (const el of modeRow.children) el.classList.remove('active');
+          b.classList.add('active');
+        });
+        modeRow.appendChild(b);
+      }
+      modeGroup.appendChild(modeRow);
+      const colRow = document.createElement('div');
+      colRow.className = 'seg-row';
+      colRow.style.marginTop = '7px';
+      for (const [key, label] of [[1, '单栏'], [2, '双栏（分页）']]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'seg' + (Number(s.columns) === key ? ' active' : '');
+        b.textContent = label;
+        b.addEventListener('click', () => {
+          ctx.settings.set({ columns: key });
+          for (const el of colRow.children) el.classList.remove('active');
+          b.classList.add('active');
+        });
+        colRow.appendChild(b);
+      }
+      modeGroup.appendChild(colRow);
+
       // ── 朗读 ──
       const ttsGroup = group('朗读');
       const rawPid = ctx.settings.get().ttsProvider;
       const pid = PROVIDERS[rawPid] ? rawPid : 'edge';
+      const normalizeVoice = (providerId, voice) => {
+        let v = String(voice || '').trim();
+        if (providerId === 'volcengine' && v && !/_v3_uranus_bigtts$/i.test(v)
+          && /(_moon_bigtts|_mars_bigtts|_uranus_bigtts)$/i.test(v)) {
+          v = '';
+        }
+        return v || PROVIDERS[providerId].defaultVoice;
+      };
 
       const provRow = document.createElement('div');
       provRow.className = 'seg-row';
@@ -153,13 +251,13 @@ export const settingsFeature = {
         return wrap;
       };
 
-      const selectRow = (labelText, key, options) => {
+      const selectRow = (labelText, key, options, forcedCur = '') => {
         const wrap = document.createElement('label');
         wrap.className = 'setting-field';
         const span = document.createElement('span');
         span.textContent = labelText;
         const sel = document.createElement('select');
-        const cur = ctx.settings.get()[key] || options[0].id;
+        const cur = forcedCur || ctx.settings.get()[key] || options[0].id;
         const opts = options.slice();
         if (cur && !opts.some((o) => o.id === cur)) opts.push({ id: cur, label: cur + '（自定义）' });
         for (const o of opts) {
@@ -179,7 +277,7 @@ export const settingsFeature = {
       if (pid === 'volcengine') {
         fields.append(
           inputRow('API Key（新版控制台）', 'ttsVolcApiKey', { type: 'password', placeholder: '新版豆包语音控制台 → API Key 管理' }),
-          selectRow('音色（3.0）', 'ttsVoice', PROVIDERS.volcengine.voices)
+          selectRow('音色（3.0）', 'ttsVoice', PROVIDERS.volcengine.voices, normalizeVoice('volcengine', s.ttsVoice))
         );
       } else if (pid === 'tencent') {
         fields.append(
@@ -216,7 +314,7 @@ export const settingsFeature = {
         testStatus.textContent = '正在测试，请稍候…';
         const def = PROVIDERS[pid];
         const cur = ctx.settings.get();
-        const voice = String(cur.ttsVoice || '').trim() || def.defaultVoice;
+        const voice = normalizeVoice(pid, cur.ttsVoice);
         const rate = Number(cur.ttsRate) || 0;
         let p = null;
         try {
@@ -251,6 +349,32 @@ export const settingsFeature = {
         skipRow.appendChild(b);
       }
       ttsGroup.appendChild(skipRow);
+
+      const volGroup = document.createElement('div');
+      volGroup.className = 'setting-group';
+      volGroup.style.marginTop = '14px';
+      const volLabel = document.createElement('div');
+      volLabel.className = 'setting-sub';
+      volLabel.textContent = '音量（1.0x 为原声）';
+      volGroup.appendChild(volLabel);
+      volGroup.appendChild(slider({
+        min: 0.2, max: 2, step: 0.05, value: Number(s.ttsVolume) || 1, suffix: 'x',
+        onInput: (v) => ctx.settings.set({ ttsVolume: v }),
+      }));
+      const pitchLabel = document.createElement('div');
+      pitchLabel.className = 'setting-sub';
+      pitchLabel.style.marginTop = '8px';
+      pitchLabel.textContent = '音高（半音，0 为原调）';
+      volGroup.appendChild(pitchLabel);
+      volGroup.appendChild(slider({
+        min: -12, max: 12, step: 1, value: Number(s.ttsPitch) || 0, suffix: '',
+        onInput: (v) => ctx.settings.set({ ttsPitch: v }),
+      }));
+      const paramNote = document.createElement('div');
+      paramNote.className = 'setting-note';
+      paramNote.textContent = '火山 3.0、Edge、阿里云、腾讯云会按各自支持的精度映射音量和音高。';
+      volGroup.appendChild(paramNote);
+      ttsGroup.appendChild(volGroup);
 
       const cacheWrap = document.createElement('div');
       cacheWrap.className = 'setting-group';

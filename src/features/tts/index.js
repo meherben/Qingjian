@@ -27,7 +27,7 @@ import { buildQueue, indexAtOffset, findResumeIndex, blockTarget } from './queue
 import { getProvider } from './providers/index.js';
 import { loadTtsPos, saveTtsPos, clearTtsPos } from '../../platform/db.js';
 
-const SLEEP_CHOICES = [0, 5, 10, 15, 30, 60];
+const SLEEP_CHOICES = [0, 5, 10, 15, 30, 60, 90];
 
 export const ttsFeature = {
   id: 'tts',
@@ -73,6 +73,9 @@ export const ttsFeature = {
     // 睡眠定时
     let sleepUntil = 0;
     let sleepTick = 0;
+    /** 读完当前章自动停止 */
+    let stopAtChapterEnd = false;
+    let exporting = false;
 
     // 断点
     /** @type {any} */
@@ -108,7 +111,40 @@ export const ttsFeature = {
         if (b instanceof HTMLButtonElement) b.disabled = !running;
       }
       if (resumeBtn instanceof HTMLElement) resumeBtn.hidden = running || !savedPos;
+      updateMediaState();
     };
+
+    const updateMediaState = () => {
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+      try { navigator.mediaSession.playbackState = running ? (paused ? 'paused' : 'playing') : 'none'; } catch { /* noop */ }
+    };
+
+    const updateMediaMetadata = () => {
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+      try {
+        const entry = ctx.book.toc.find((t) => t.chapterIndex === chapterIndex);
+        const title = (entry && entry.label) || ('第 ' + (chapterIndex + 1) + ' 章');
+        if (typeof MediaMetadata !== 'undefined') {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title,
+            artist: ctx.book.meta.creator || '青简',
+            album: ctx.book.meta.title || '',
+          });
+        }
+      } catch { /* noop */ }
+    };
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler('play', () => { if (running && paused) togglePause(); else if (!running) playPause(); });
+        navigator.mediaSession.setActionHandler('pause', () => { if (running && !paused) togglePause(); });
+        navigator.mediaSession.setActionHandler('stop', () => { if (running) stop(); });
+        navigator.mediaSession.setActionHandler('previoustrack', () => seekBlock(-1));
+        navigator.mediaSession.setActionHandler('nexttrack', () => seekBlock(1));
+        navigator.mediaSession.setActionHandler('seekbackward', () => seek(-1));
+        navigator.mediaSession.setActionHandler('seekforward', () => seek(1));
+      } catch { /* 某些动作不支持时忽略 */ }
+    }
 
     const setStatus = (text) => {
       if (barText) barText.textContent = text;
@@ -151,6 +187,11 @@ export const ttsFeature = {
     // ── 睡眠定时 ────────────────────────────────────────
     const updateSleepChip = () => {
       if (!sleepLeft) return;
+      if (stopAtChapterEnd) {
+        sleepLeft.hidden = false;
+        sleepLeft.textContent = '读完本章停';
+        return;
+      }
       if (!sleepUntil) { sleepLeft.hidden = true; sleepLeft.textContent = ''; return; }
       const left = Math.max(0, sleepUntil - Date.now());
       const sec = Math.ceil(left / 1000);
@@ -158,16 +199,23 @@ export const ttsFeature = {
       sleepLeft.textContent = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
     };
 
-    /** @param {number} minutes 0 = 关闭 */
+    /** @param {number|string} minutes 0 = 关闭，'chapter' = 读完本章 */
     const setSleep = (minutes) => {
       if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
+      stopAtChapterEnd = minutes === 'chapter';
+      if (stopAtChapterEnd) {
+        sleepUntil = 0;
+        updateSleepChip();
+        if (sleepSel) sleepSel.value = 'chapter';
+        return;
+      }
       if (!minutes) {
         sleepUntil = 0;
         updateSleepChip();
         if (sleepSel) sleepSel.value = '0';
         return;
       }
-      sleepUntil = Date.now() + minutes * 60000;
+      sleepUntil = Date.now() + Number(minutes) * 60000;
       updateSleepChip();
       sleepTick = setInterval(() => {
         updateSleepChip();
@@ -247,6 +295,16 @@ export const ttsFeature = {
       }
       // 非预设值视为自定义音色 ID（设置面板可以手填），刷新下拉时会补进选项
       return cur || def.defaultVoice;
+    };
+
+    const voiceOpts = () => {
+      const st = ctx.settings.get();
+      return {
+        voice: voiceFor(),
+        rate: Number(st.ttsRate) || 0,
+        volume: Number(st.ttsVolume) || 1,
+        pitch: Number(st.ttsPitch) || 0,
+      };
     };
 
     const refreshVoiceOptions = () => {
@@ -346,6 +404,11 @@ export const ttsFeature = {
       clearHighlights();
       flushSave();
       if (opt.saveProgress !== false) saveReadingPos();
+      if (stopAtChapterEnd) {
+        stopAtChapterEnd = false;
+        if (sleepSel) sleepSel.value = '0';
+        updateSleepChip();
+      }
       setStatus(message || '已停止');
       syncBar();
     };
@@ -413,7 +476,7 @@ export const ttsFeature = {
         }
 
         if (id !== runId) return false;
-        const opts = { voice: voiceFor(), rate: ctx.settings.get().ttsRate || 0 };
+        const opts = voiceOpts();
         // 预取下一句，消掉句间停顿
         if (queue[cursor + 1]) p.warm(queue[cursor + 1].text, opts);
 
@@ -463,6 +526,7 @@ export const ttsFeature = {
       cursor = from;
       // 目录据此展开当前章的分支；只在实际开始念某一章时发
       ctx.events.emit('tts:chapter', chapterIndex);
+      updateMediaMetadata();
       while (id === runId && cursor < queue.length) {
         const item = queue[cursor];
         const cv = await ctx.view.ensureChapter(chapterIndex);
@@ -486,6 +550,15 @@ export const ttsFeature = {
       }
 
       if (id !== runId) return;
+
+      if (stopAtChapterEnd) {
+        stopAtChapterEnd = false;
+        if (sleepSel) sleepSel.value = '0';
+        updateSleepChip();
+        stop('已读完本章');
+        ctx.ui.toast('已读完本章，朗读自动停止');
+        return;
+      }
 
       // 本章读完，自动进入下一章
       if (chapterIndex < ctx.view.count - 1) {
@@ -633,6 +706,128 @@ export const ttsFeature = {
       else start();
     };
 
+    const downloadBlob = (name, blob) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+    };
+
+    const buildWav = (buffers, channels, sampleRate, totalFrames) => {
+      const dataSize = totalFrames * channels * 2;
+      const ab = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(ab);
+      const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + dataSize, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, channels, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * channels * 2, true);
+      view.setUint16(32, channels * 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      view.setUint32(40, dataSize, true);
+      let frameOff = 0;
+      for (const rec of buffers) {
+        const buf = rec.buf;
+        const chData = [];
+        for (let c = 0; c < channels; c++) chData.push(buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)));
+        for (let i = 0; i < buf.length; i++) {
+          for (let c = 0; c < channels; c++) {
+            const sample = Math.max(-1, Math.min(1, chData[c][i]));
+            view.setInt16(44 + ((frameOff + i) * channels + c) * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+          }
+        }
+        frameOff += buf.length;
+      }
+      return new Blob([ab], { type: 'audio/wav' });
+    };
+
+    /** 导出当前章节为 WAV（解码后拼接 PCM）与逐句时间戳 JSON */
+    const exportChapterAudio = async () => {
+      if (exporting) return;
+      const idx = ctx.view.currentIndex();
+      const exportBtn = bar ? bar.querySelector('[data-act="export"]') : null;
+      exporting = true;
+      if (exportBtn instanceof HTMLButtonElement) exportBtn.disabled = true;
+      if (running) stop('已停止，准备导出');
+      showBar();
+      let ac = null;
+      try {
+        const cv = await ctx.view.ensureChapter(idx);
+        if (!cv) throw new Error('当前章节尚未就绪');
+        const q = buildQueue(cv, { skipNotes: skipNotes() });
+        if (!q.length) throw new Error('本章没有可导出的文字');
+        const p = await ensureProvider();
+        const opts = voiceOpts();
+        const AudioCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtor) throw new Error('当前浏览器不支持音频解码');
+        ac = new AudioCtor();
+        const buffers = [];
+        const sentences = [];
+        let acc = 0;
+        for (let i = 0; i < q.length; i++) {
+          setStatus('导出中：合成 ' + (i + 1) + '/' + q.length);
+          const res = await p.synthesize(q[i].text, opts);
+          const ab2 = await res.blob.arrayBuffer();
+          const buf = await ac.decodeAudioData(ab2.slice(0));
+          buffers.push({ buf, item: q[i] });
+          sentences.push({
+            index: i,
+            chapterIndex: idx,
+            block: q[i].block,
+            start: q[i].start,
+            end: q[i].end,
+            text: q[i].text,
+            startMs: Math.round(acc * 1000),
+            endMs: Math.round((acc + buf.duration) * 1000),
+          });
+          acc += buf.duration;
+        }
+        if (!buffers.length) throw new Error('没有合成出音频');
+        setStatus('正在生成 WAV…');
+        const channels = buffers.reduce((m, b) => Math.max(m, b.buf.numberOfChannels), 1);
+        const sampleRate = buffers[0].buf.sampleRate;
+        const totalFrames = buffers.reduce((n, b) => n + b.buf.length, 0);
+        const wav = buildWav(buffers, channels, sampleRate, totalFrames);
+        const safe = String(ctx.book.meta.title || 'book').replace(/[\\/:*?"<>|]/g, '_');
+        const base = safe + '-第' + (idx + 1) + '章';
+        downloadBlob(base + '.wav', wav);
+        const entry = ctx.book.toc.find((t) => t.chapterIndex === idx);
+        const meta = {
+          book: { id: ctx.book.id, title: ctx.book.meta.title, creator: ctx.book.meta.creator || '' },
+          chapter: { index: idx, title: (entry && entry.label) || ('第 ' + (idx + 1) + ' 章') },
+          voice: opts.voice,
+          rate: opts.rate,
+          volume: opts.volume,
+          pitch: opts.pitch,
+          sampleRate,
+          durationMs: Math.round(acc * 1000),
+          exportedAt: new Date().toISOString(),
+          sentences,
+        };
+        downloadBlob(base + '.json', new Blob([JSON.stringify(meta, null, 2)], { type: 'application/json;charset=utf-8' }));
+        setStatus('已导出 WAV 与时间戳');
+        ctx.ui.toast('已导出本章音频与时间戳');
+      } catch (err) {
+        console.warn('[reader] 导出音频失败', err);
+        setStatus('导出失败');
+        ctx.ui.toast('导出失败：' + String((err && err.message) || err).slice(0, 120));
+      } finally {
+        exporting = false;
+        if (exportBtn instanceof HTMLButtonElement) exportBtn.disabled = false;
+        if (ac) { try { ac.close(); } catch { /* noop */ } }
+      }
+    };
+
     // ── 控制条绑定 ──────────────────────────────────────
     if (rateSel) {
       for (let i = -5; i <= 6; i++) {
@@ -679,8 +874,15 @@ export const ttsFeature = {
         o.textContent = m === 0 ? '不定时' : m + ' 分钟';
         sleepSel.appendChild(o);
       }
+      const chapterOpt = document.createElement('option');
+      chapterOpt.value = 'chapter';
+      chapterOpt.textContent = '读完本章';
+      sleepSel.appendChild(chapterOpt);
       sleepSel.value = '0';
-      sleepSel.addEventListener('change', () => setSleep(Number(sleepSel.value) || 0));
+      sleepSel.addEventListener('change', () => {
+        const v = sleepSel.value;
+        setSleep(v === 'chapter' ? 'chapter' : (Number(v) || 0));
+      });
     }
 
     if (bar) {
@@ -708,6 +910,9 @@ export const ttsFeature = {
             break;
           case 'resume':
             resumeSaved();
+            break;
+          case 'export':
+            exportChapterAudio();
             break;
           case 'close':
             stop();
@@ -788,6 +993,9 @@ export const ttsFeature = {
 
     d.add(() => {
       stop();
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try { navigator.mediaSession.playbackState = 'none'; } catch { /* noop */ }
+      }
       if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
       disposeProvider();
       hideBar();

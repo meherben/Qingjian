@@ -122,6 +122,10 @@ export class VolcengineProvider extends HttpTtsProvider {
 
     const url = V30_ENDPOINT + '/' + encodeURIComponent(voice) + '/streaming';
     const speed = Math.min(2, Math.max(0.5, 1 + (Number(opts.rate) || 0)));
+    const volRaw = Number(opts.volume);
+    const volume = Number.isFinite(volRaw) ? Math.min(2, Math.max(0.1, volRaw)) : 1;
+    const pitchRaw = Number(opts.pitch);
+    const pitch = Number.isFinite(pitchRaw) ? Math.min(12, Math.max(-12, pitchRaw)) : 0;
     const body = {
       text,
       model_id: V30_MODEL_ID,
@@ -132,8 +136,8 @@ export class VolcengineProvider extends HttpTtsProvider {
       },
       voice_settings: {
         speed: Math.round(speed * 100) / 100,
-        volume: 1.0,
-        pitch: 0,
+        volume: Math.round(volume * 100) / 100,
+        pitch: Math.round(pitch * 10) / 10,
       },
       enable_subtitle: false,
       enable_inline_tag: false,

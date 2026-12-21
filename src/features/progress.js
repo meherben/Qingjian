@@ -21,6 +21,28 @@ function capture(ctx) {
 
   if (!cv) return { chapterIndex, ratio, anchor: null };
 
+  // 分页模式：章节内容是横向滚动的多栏，caretRangeFromPoint 在页边距/视口角落不可靠，
+  // 直接找当前页最左上方可见的正文块作为锚点；页码比例另存，锚点失效时按页恢复。
+  if (cv.paged) {
+    const sr = cv.stage.getBoundingClientRect();
+    const blocks = cv.blocks;
+    let best = null;
+    for (let i = 0; i < blocks.length; i++) {
+      const r = blocks[i].getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.right <= sr.left + 1 || r.left >= sr.right - 1) continue;
+      if (r.bottom <= sr.top + 1 || r.top >= sr.bottom - 1) continue;
+      if (!best || r.top < best.top - 1 || (Math.abs(r.top - best.top) <= 1 && r.left < best.left)) {
+        best = { i, top: r.top, left: r.left };
+      }
+    }
+    if (best) {
+      const text = blocks[best.i].textContent || '';
+      return { chapterIndex, ratio, anchor: makeAnchor(chapterIndex, best.i, 0, text, ratio) };
+    }
+    return { chapterIndex, ratio, anchor: null };
+  }
+
   const scrollerRect = ctx.view.scroller.getBoundingClientRect();
   const probeX = scrollerRect.left + Math.min(120, scrollerRect.width / 2);
   const probeY = scrollerRect.top + 12;

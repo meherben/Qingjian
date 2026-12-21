@@ -25,6 +25,8 @@ import { searchFeature } from '../src/features/search.js';
 import { shortcutsFeature } from '../src/features/shortcuts.js';
 import { settingsFeature } from '../src/features/settings.js';
 import { ttsFeature } from '../src/features/tts/index.js';
+import { notesFeature } from '../src/features/notes.js';
+import { footnotesFeature } from '../src/features/footnotes.js';
 
 const MIME = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
@@ -88,6 +90,7 @@ const ICONS = {
   toc: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 4.2h10M3 8h10M3 11.8h6"/></svg>',
   search: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7.1" cy="7.1" r="4.1"/><path d="M10.2 10.2l3.2 3.2"/></svg>',
   settings: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="2.1"/><path d="M8 1.9v1.7M8 12.4v1.7M1.9 8h1.7M12.4 8h1.7M3.7 3.7l1.2 1.2M11.1 11.1l1.2 1.2M12.3 3.7l-1.2 1.2M4.9 11.1l-1.2 1.2"/></svg>',
+  notes: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.2h6.2l2.8 2.8v6.8H3.5z"/><path d="M9.6 3.2v2.9h2.9M5.5 8.4h5M5.5 10.9h3.5"/></svg>',
   tts: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.6 6.3h2.2L9.3 3.5v9L5.8 9.7H3.6z"/><path d="M11.3 6.1a2.7 2.7 0 010 3.8"/></svg>',
 };
 
@@ -344,6 +347,24 @@ el.back.addEventListener('click', async () => {
     /** @type {Map<string, string>} */
     const blobUrls = new Map();
 
+    const isPaged = () => settings.viewMode === 'paged';
+    const pageHeight = () => Math.max(180, el.scroller.clientHeight || (window.innerHeight - 76));
+    const isPagedNow = isPaged;
+
+    /** 把当前阅读模式应用到章节视图 */
+    function applyCvLayout(cv) {
+      if (!cv) return;
+      cv.setPaged(isPagedNow(), settings.columns === 2 ? 2 : 1, pageHeight());
+    }
+
+    // 首屏挂载前先把模式与估算高度定下来
+    document.documentElement.dataset.viewMode = isPaged() ? 'paged' : 'scroll';
+    if (isPaged()) {
+      el.scroller.classList.add('paged');
+      virtualizer.opts.estimate = pageHeight();
+      virtualizer.invalidateHeights();
+    }
+
     /**
      * 把书内资源解析成 blob URL。同一张图只解码一次。
      * @param {string} path
@@ -375,7 +396,10 @@ el.back.addEventListener('click', async () => {
           const cv = new ChapterView(sheet);
           cv.render(built.fragment);
           mounted.set(index, cv);
+          // 先入 DOM 再套分页布局：setPaged 要读 stage.clientWidth，脱离文档时只能拿到 0
           virtualizer.mount(index, cv.host);
+          applyCvLayout(cv);
+          events.emit('chapter:mounted', index, cv);
           return cv;
         } catch (err) {
           console.error('[reader] 章节加载失败：' + index, err);
@@ -385,6 +409,8 @@ el.back.addEventListener('click', async () => {
           cv.render(tip);
           mounted.set(index, cv);
           virtualizer.mount(index, cv.host);
+          applyCvLayout(cv);
+          events.emit('chapter:mounted', index, cv);
           return cv;
         } finally {
           loading.delete(index);
@@ -399,6 +425,7 @@ el.back.addEventListener('click', async () => {
     function releaseChapter(index) {
       const cv = mounted.get(index);
       if (!cv) return;
+      events.emit('chapter:released', index, cv);
       virtualizer.unmount(index);
       mounted.delete(index);
       cv.destroy();
@@ -430,7 +457,12 @@ el.back.addEventListener('click', async () => {
     function updateChrome() {
       const idx = view.currentIndex();
       el.progressBar.style.transform = 'scaleX(' + view.percent().toFixed(4) + ')';
-      el.chapterText.textContent = '第 ' + (idx + 1) + ' / ' + view.count + ' 章';
+      let label = '第 ' + (idx + 1) + ' / ' + view.count + ' 章';
+      if (isPaged()) {
+        const cv = mounted.get(idx);
+        if (cv) label += ' · 第 ' + (cv.currentPage() + 1) + ' / ' + cv.pageCount() + ' 页';
+      }
+      el.chapterText.textContent = label;
       el.toolbar.classList.toggle('scrolled', el.scroller.scrollTop > 2);
     }
 
@@ -441,6 +473,8 @@ el.back.addEventListener('click', async () => {
 
       currentIndex: () => virtualizer.currentIndex(),
       chapterView: (i) => mounted.get(i) || null,
+      mountedChapters: () => Array.from(mounted.entries()),
+      isPaged,
       ensureChapter,
 
       /**
@@ -459,7 +493,7 @@ el.back.addEventListener('click', async () => {
       },
 
       percent() {
-        return Math.min(1, Math.max(0, (virtualizer.currentIndex() + virtualizer.ratioInCurrent()) / view.count));
+        return Math.min(1, Math.max(0, (virtualizer.currentIndex() + view.ratioInCurrent()) / view.count));
       },
 
       percentText() {
@@ -467,7 +501,13 @@ el.back.addEventListener('click', async () => {
         return p < 0.05 ? '0%' : p.toFixed(1) + '%';
       },
 
-      ratioInCurrent: () => virtualizer.ratioInCurrent(),
+      ratioInCurrent: () => {
+        if (isPaged()) {
+          const cv = mounted.get(virtualizer.currentIndex());
+          return cv ? cv.pageRatio() : 0;
+        }
+        return virtualizer.ratioInCurrent();
+      },
 
       /**
        * @param {number} index
@@ -480,19 +520,99 @@ el.back.addEventListener('click', async () => {
         // 挂载时的高度测量排在这一帧，等它跑完偏移才是准的
         await new Promise((r) => requestAnimationFrame(r));
 
-        let top = virtualizer.offsets[target] || 0;
-        // 片段可能是 #id，也可能是老书里的 <a name="id">；findAnchor 两种都认
         const anchor = cv && fragment ? cv.findAnchor(fragment) : null;
-        if (anchor && cv) {
-          const scrollerRect = el.scroller.getBoundingClientRect();
-          const hostRect = cv.host.getBoundingClientRect();
-          const hostTop = hostRect.top - scrollerRect.top + el.scroller.scrollTop;
-          top = hostTop + (anchor.getBoundingClientRect().top - hostRect.top) - 10;
+        if (isPaged()) {
+          el.scroller.scrollTo({ top: Math.max(0, virtualizer.offsets[target] || 0), behavior: 'auto' });
+          if (cv) {
+            if (anchor) cv.revealElement(anchor);
+            else cv.gotoPage(0);
+          }
+        } else {
+          let top = virtualizer.offsets[target] || 0;
+          if (anchor && cv) {
+            const scrollerRect = el.scroller.getBoundingClientRect();
+            const hostRect = cv.host.getBoundingClientRect();
+            const hostTop = hostRect.top - scrollerRect.top + el.scroller.scrollTop;
+            top = hostTop + (anchor.getBoundingClientRect().top - hostRect.top) - 10;
+          }
+          el.scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
         }
-        el.scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
 
         lastChapter = target;
         events.emit('view:chapter', target);
+        updateChrome();
+      },
+
+      /** 跳到指定章节的指定页（0 或 'last'）；滚动模式下退化为章节跳转 */
+      async gotoChapterPage(index, page) {
+        const target = Math.min(view.count - 1, Math.max(0, index));
+        if (!isPaged()) {
+          await view.goto(target);
+          if (page === 'last') virtualizer.scrollToRatio(target, 1);
+          return;
+        }
+        await view.goto(target);
+        await new Promise((r) => requestAnimationFrame(r));
+        const cv = mounted.get(target);
+        if (cv) {
+          const last = Math.max(0, cv.pageCount() - 1);
+          cv.gotoPage(page === 'last' ? last : Number(page) || 0);
+        }
+        updateChrome();
+        events.emit('view:scroll', target);
+      },
+
+      async nextPage() {
+        if (!isPaged()) {
+          el.scroller.scrollBy({ top: el.scroller.clientHeight * 0.88, behavior: 'smooth' });
+          return;
+        }
+        const idx = virtualizer.currentIndex();
+        const cv = mounted.get(idx);
+        if (cv && cv.currentPage() < cv.pageCount() - 1) {
+          cv.gotoPage(cv.currentPage() + 1);
+          updateChrome();
+          events.emit('view:scroll', idx);
+          return;
+        }
+        if (idx < view.count - 1) {
+          await view.goto(idx + 1);
+          updateChrome();
+          events.emit('view:scroll', idx + 1);
+        }
+      },
+
+      async prevPage() {
+        if (!isPaged()) {
+          el.scroller.scrollBy({ top: -el.scroller.clientHeight * 0.88, behavior: 'smooth' });
+          return;
+        }
+        const idx = virtualizer.currentIndex();
+        const cv = mounted.get(idx);
+        if (cv && cv.currentPage() > 0) {
+          cv.gotoPage(cv.currentPage() - 1);
+          updateChrome();
+          events.emit('view:scroll', idx);
+          return;
+        }
+        if (idx > 0) await view.gotoChapterPage(idx - 1, 'last');
+      },
+
+      /** 把当前阅读模式应用到全部已挂载章节，并刷新虚拟列表高度 */
+      applyLayoutMode() {
+        const paged = isPaged();
+        document.documentElement.dataset.viewMode = paged ? 'paged' : 'scroll';
+        el.scroller.classList.toggle('paged', paged);
+        virtualizer.opts.estimate = paged ? pageHeight() : 900;
+        const cur = virtualizer.currentIndex();
+        for (const [, cv] of mounted) applyCvLayout(cv);
+        virtualizer.invalidateHeights();
+        requestAnimationFrame(() => {
+          virtualizer.remeasure();
+          virtualizer.scrollToIndex(cur);
+          updateChrome();
+          events.emit('view:scroll', cur);
+        });
       },
 
       scrollToIndex: (i, smooth) => virtualizer.scrollToIndex(i, smooth),
@@ -519,18 +639,32 @@ el.back.addEventListener('click', async () => {
         if (!cv) { virtualizer.scrollToRatio(target, ratio); return; }
         await new Promise((r) => requestAnimationFrame(r));
 
+        const fallbackRatio = () => {
+          if (isPaged()) cv.gotoPage(Math.round(ratio * Math.max(0, cv.pageCount() - 1)));
+          else virtualizer.scrollToRatio(target, ratio);
+        };
+
         /** 按文本锚点落一次位，锚点已失效返回 false */
         const place = () => {
           const pos = resolveAnchor(anchor, cv.blockTexts());
-          const range = cv.rangeAt(pos.block, pos.offset);
+          const range = cv.rangeAt(pos.block, pos.offset, 0) || cv.rangeAt(pos.block, pos.offset, 1);
           if (!range) return false;
+          if (isPaged()) {
+            cv.revealRange(range);
+            return true;
+          }
           const rect = range.getBoundingClientRect();
           const base = el.scroller.getBoundingClientRect();
           el.scroller.scrollBy({ top: rect.top - base.top - 40 });
           return true;
         };
 
-        if (!place()) { virtualizer.scrollToRatio(target, ratio); return; }
+        if (!place()) {
+          fallbackRatio();
+          updateChrome();
+          events.emit('view:scroll', target);
+          return;
+        }
 
         // 缓冲区的邻居章还会补量一两次，每次都会把正文推一段。稳住再收手。
         let last = virtualizer.offsets[target] || 0;
@@ -541,6 +675,8 @@ el.back.addEventListener('click', async () => {
           last = now;
           place();
         }
+        updateChrome();
+        events.emit('view:scroll', target);
       },
 
       invalidateHeights() {
@@ -560,12 +696,35 @@ el.back.addEventListener('click', async () => {
       });
     }, { passive: true });
 
-    // 宽度变化 → 所有已测高度作废
+    // 宽度/高度变化 → 重新计算分页尺寸并作废已测高度
     let resizeTimer = 0;
     window.addEventListener('resize', () => {
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => view.invalidateHeights(), 150);
+      resizeTimer = setTimeout(() => {
+        if (isPaged()) {
+          const pages = new Map();
+          for (const [i, cv] of mounted) pages.set(i, cv.currentPage());
+          for (const [i, cv] of mounted) {
+            applyCvLayout(cv);
+            if (pages.has(i)) cv.gotoPage(pages.get(i));
+          }
+        }
+        view.invalidateHeights();
+      }, 150);
     });
+
+    // 分页模式：滚轮/触控板上下滑动也用于翻页
+    let wheelLock = 0;
+    el.scroller.addEventListener('wheel', (ev) => {
+      if (!isPaged() || ev.ctrlKey) return;
+      ev.preventDefault();
+      if (Date.now() < wheelLock) return;
+      const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+      if (Math.abs(delta) < 4) return;
+      wheelLock = Date.now() + 280;
+      if (delta > 0) view.nextPage();
+      else view.prevPage();
+    }, { passive: false });
 
     // 面板开合同样会改变正文宽度。等滑出动画结束再作废高度，
     // 并按"原来的章 + 章内比例"把位置放回去，否则读者会莫名其妙往回跳一段。
@@ -576,7 +735,10 @@ el.back.addEventListener('click', async () => {
       // 以前这里是"作废全部高度 + 按章内比例还原"，但远处章节只有 800px 的
       // 估计高度，按估计值算出的绝对位置会差出好几章——目录跳转后被弹回原处就是这么来的。
       // 保持像素位置最多让正文错半行，比整章跳走好得多。
-      panelTimer = setTimeout(() => virtualizer.remeasure(), 260);
+      panelTimer = setTimeout(() => {
+        if (isPaged()) for (const [, cv] of mounted) applyCvLayout(cv);
+        virtualizer.remeasure();
+      }, 260);
     };
 
     // ── 组装 ctx ──
@@ -624,17 +786,28 @@ el.back.addEventListener('click', async () => {
     const stopCacheWatch = settingsApi.subscribe((patch) => {
       if ('ttsCacheMB' in patch) ttsCache.setBudget((patch.ttsCacheMB || 64) * 1024 * 1024);
     });
+    // 阅读模式 / 分栏变化时重建分页布局
+    const stopLayoutWatch = settingsApi.subscribe((patch) => {
+      if ('viewMode' in patch || 'columns' in patch) view.applyLayoutMode();
+    });
 
     const registry = new Registry(ctx)
       .register(tocFeature)
       .register(progressFeature)
       .register(searchFeature)
+      .register(notesFeature)
+      .register(footnotesFeature)
       .register(shortcutsFeature)
       .register(settingsFeature)
       .register(ttsFeature);
 
     await registry.activateAll();
 
+    if (isPaged()) {
+      document.documentElement.dataset.viewMode = 'paged';
+      el.scroller.classList.add('paged');
+      virtualizer.opts.estimate = pageHeight();
+    }
     ui.setProgress('0%');
     updateChrome();
 
@@ -663,6 +836,7 @@ el.back.addEventListener('click', async () => {
     // 离开时释放 Worker 与 blob URL
     window.addEventListener('pagehide', () => {
       stopCacheWatch();
+      stopLayoutWatch();
       for (const url of blobUrls.values()) URL.revokeObjectURL(url);
       blobUrls.clear();
       parser.close();

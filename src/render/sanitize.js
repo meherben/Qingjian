@@ -58,8 +58,8 @@ function shouldSkip(el) {
   const cls = el.getAttribute('class');
   if (cls && SKIP_CLASS.test(cls)) return true;
 
-  // <aside> 在 EPUB 里九成是脚注/边注，没有其他语义标记时也按跳过处理
-  if (el.localName.toLowerCase() === 'aside' && !el.textContent.trim().length) return true;
+  // <aside> 在 EPUB 里九成是脚注/边注；即使没有语义标记也按跳过处理
+  if (el.localName.toLowerCase() === 'aside') return true;
   return false;
 }
 
@@ -108,9 +108,12 @@ function walk(node, resources, basePath) {
 
     if (tag === 'img' || tag === 'image') {
       const raw = el.getAttribute('src') || el.getAttribute('xlink:href') || el.getAttribute('href') || '';
-      if (!raw || /^(https?:|data:)/i.test(raw)) {
-        // 远程图片和 data URI 保留原样：前者可能被 CSP 拦，后者本身安全
-      } else {
+      if (!raw || /^https?:/i.test(raw)) {
+        // 远程图片直接移除：阅读器必须保持离线，不能在渲染时偷偷联网
+        el.remove();
+        continue;
+      }
+      if (!/^data:/i.test(raw)) {
         resources.push({ el, path: resolvePath(basePath, raw), kind: 'img' });
       }
       el.removeAttribute('srcset');

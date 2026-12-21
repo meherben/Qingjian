@@ -82,11 +82,16 @@ self.onmessage = async (ev) => {
 
       case 'search': {
         if (!book) throw new Error('尚未打开书籍');
+        const opt = ev.data.opts || {};
         reply(await searchChapters({
           chapters: book.chapters,
           getText: chapterText,
           query: ev.data.query,
           limit: ev.data.limit || 300,
+          regex: !!opt.regex,
+          caseSensitive: !!opt.caseSensitive,
+          wholeWord: !!opt.wholeWord,
+          scope: opt.scope == null ? null : Number(opt.scope),
         }));
         break;
       }

@@ -35,6 +35,48 @@ export function htmlToText(html) {
 }
 
 /**
+ * 把用户输入编译成匹配器。
+ * regex=true 时按正则解析（非法表达式会抛错）；wholeWord 使用 Unicode 字母数字边界。
+ * 普通文本会先转义正则元字符。
+ * @param {string} query
+ * @param {{regex?:boolean, caseSensitive?:boolean, wholeWord?:boolean}} [opts]
+ * @returns {RegExp|null}
+ */
+export function compileSearch(query, opts = {}) {
+  const raw = String(query == null ? '' : query);
+  if (!raw) return null;
+  const flags = 'gu' + (opts.caseSensitive ? '' : 'i');
+  const source = opts.regex ? raw : raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wrapped = opts.wholeWord
+    ? '(?<![\\p{L}\\p{N}_])(?:' + source + ')(?![\\p{L}\\p{N}_])'
+    : source;
+  return new RegExp(wrapped, flags);
+}
+
+/**
+ * 在一段文本里找出所有命中，返回位置和长度。
+ * Worker 与主线程共用同一份实现，保证"本章第几次命中"的序号严格一致。
+ * @param {string} text
+ * @param {string} query
+ * @param {{regex?:boolean, caseSensitive?:boolean, wholeWord?:boolean}} [opts]
+ * @returns {Array<{index:number, length:number}>}
+ */
+export function findMatches(text, query, opts = {}) {
+  const src = String(text || '');
+  let re;
+  try { re = compileSearch(query, opts); } catch { return []; }
+  if (!re) return [];
+  const out = [];
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (!m[0].length) { re.lastIndex++; if (re.lastIndex > src.length) break; continue; }
+    out.push({ index: m.index, length: m[0].length });
+    if (out.length >= 5000) break;
+  }
+  return out;
+}
+
+/**
  * 全书搜索。
  *
  * @param {object} opts
@@ -42,16 +84,23 @@ export function htmlToText(html) {
  * @param {(index:number)=>Promise<string>} opts.getText 取某章纯文本
  * @param {string} opts.query
  * @param {number} [opts.limit]
+ * @param {boolean} [opts.regex]
+ * @param {boolean} [opts.caseSensitive]
+ * @param {boolean} [opts.wholeWord]
+ * @param {number|null} [opts.scope] 限定章节序号；null/undefined = 全书
  * @returns {Promise<Array<{chapter:number, ordinal:number, before:string, match:string, after:string}>>}
  */
-export async function searchChapters({ chapters, getText, query, limit = 300 }) {
+export async function searchChapters({ chapters, getText, query, limit = 300, regex = false, caseSensitive = false, wholeWord = false, scope = null }) {
   const q = String(query || '').trim();
   if (!q) return [];
-  const needle = q.toLowerCase();
+  const matchOpts = { regex, caseSensitive, wholeWord };
+  // 先编译一次，非法正则在解压任何章节之前就报错
+  compileSearch(q, matchOpts);
 
   const hits = [];
   for (const ch of chapters) {
     if (hits.length >= limit) break;
+    if (scope != null && ch.index !== scope) continue;
 
     let text;
     try {
@@ -60,25 +109,19 @@ export async function searchChapters({ chapters, getText, query, limit = 300 }) 
       continue; // 单章解压失败不该让整次搜索失败
     }
 
-    const hay = text.toLowerCase();
-    let from = 0;
-    let ordinal = 0;
-
-    for (;;) {
+    const found = findMatches(text, q, matchOpts);
+    for (let ordinal = 0; ordinal < found.length; ordinal++) {
       if (hits.length >= limit) break;
-      const at = hay.indexOf(needle, from);
-      if (at < 0) break;
-
+      const m = found[ordinal];
+      const at = m.index;
+      const len = m.length;
       hits.push({
         chapter: ch.index,
         ordinal,
         before: text.slice(Math.max(0, at - 32), at).replace(/\n/g, ' '),
-        match: text.slice(at, at + q.length),
-        after: text.slice(at + q.length, at + q.length + 48).replace(/\n/g, ' '),
+        match: text.slice(at, at + len),
+        after: text.slice(at + len, at + len + 48).replace(/\n/g, ' '),
       });
-
-      ordinal++;
-      from = at + Math.max(1, q.length);
     }
   }
 

@@ -78,8 +78,8 @@ export function resource(path) {
  * @param {string} query
  * @param {number} [limit]
  */
-export function search(query, limit = 300) {
-  return call('search', { query, limit });
+export function search(query, limit = 300, opts = {}) {
+  return call('search', { query, limit, opts });
 }
 
 /** 释放 Worker 和整本书的内存 */
