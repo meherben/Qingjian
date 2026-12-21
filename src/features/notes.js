@@ -167,7 +167,7 @@ export const notesFeature = {
         if (!pendingSnap) return;
         addAnnotation(pendingSnap, key, '');
         hideSelBar();
-        try { document.getSelection().removeAllRanges(); } catch { /* noop */ }
+        ctx.view.clearSelection();
       });
       selBar.appendChild(b);
     }
@@ -252,7 +252,7 @@ export const notesFeature = {
       } else if (cur.snap) {
         await addAnnotation(cur.snap, cur.color || 'yellow', note);
       }
-      try { document.getSelection().removeAllRanges(); } catch { /* noop */ }
+      ctx.view.clearSelection();
       closeEditor();
     });
     edCancel.addEventListener('click', closeEditor);
@@ -267,17 +267,14 @@ export const notesFeature = {
 
     // ── 选区捕获 ──────────────────────────────────────
     const readSelection = () => {
-      let sel = null;
-      try { sel = document.getSelection(); } catch { return null; }
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
-      const range = sel.getRangeAt(0);
-      const text = sel.toString().replace(/\s+/g, ' ').trim();
+      // 正文在 Shadow DOM 里，document.getSelection() 拿到的是被重定向到宿主的假 Range
+      const active = ctx.view.selection();
+      if (!active) return null;
+      const { range, index, view } = active;
+      const text = range.toString().replace(/\s+/g, ' ').trim();
       if (!text) return null;
-      const startFound = ctx.view.chapterViewContaining(range.startContainer);
-      const endFound = ctx.view.chapterViewContaining(range.endContainer);
-      if (!startFound || !endFound || startFound.index !== endFound.index) return null;
-      const s = startFound.view.locate(range.startContainer, range.startOffset);
-      const e = endFound.view.locate(range.endContainer, range.endOffset);
+      const s = view.locate(range.startContainer, range.startOffset);
+      const e = view.locate(range.endContainer, range.endOffset);
       if (!s || !e) return null;
       if (s.block > e.block || (s.block === e.block && s.offset >= e.offset)) return null;
       let rect = null;
@@ -286,7 +283,7 @@ export const notesFeature = {
         rect = rects && rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
       } catch { /* noop */ }
       return {
-        chapterIndex: startFound.index,
+        chapterIndex: index,
         block: s.block,
         start: s.offset,
         endBlock: e.block,
@@ -318,24 +315,25 @@ export const notesFeature = {
         if (editor.classList.contains('hidden') === false) return;
         const target = ev.target;
         if (target instanceof Element && target.closest('a, img, image')) return;
-        const sel = document.getSelection();
-        if (sel && !sel.isCollapsed) return;
-        let caret = null;
-        try { caret = document.caretRangeFromPoint(ev.clientX, ev.clientY); } catch { return; }
-        if (!caret || !caret.startContainer) return;
-        const hit = cv.locate(caret.startContainer, caret.startOffset);
-        if (!hit) return;
+        if (ctx.view.selection()) return;
+        const x = ev.clientX;
+        const y = ev.clientY;
+        // 点击命中改用高亮 Range 的屏幕矩形判断：
+        // document.caretRangeFromPoint 在 Shadow DOM 里拿到的是宿主节点，定位不到正文。
         const found = list.find((ann) => {
           if (ann.chapterIndex !== index) return false;
-          const pos = resolveNote(cv, ann);
-          if (!pos) return false;
-          if (hit.block === pos.block && hit.offset >= pos.start && hit.offset <= pos.end) return true;
-          if (hit.block > pos.block && hit.block < pos.endBlock) return true;
-          if (hit.block === pos.endBlock && hit.offset <= pos.end) return true;
+          for (const r of rangesFor(cv, ann)) {
+            const rects = r.getClientRects();
+            for (let i = 0; i < rects.length; i++) {
+              const rc = rects[i];
+              if (rc.width <= 0 || rc.height <= 0) continue;
+              if (x >= rc.left - 1 && x <= rc.right + 1 && y >= rc.top - 1 && y <= rc.bottom + 1) return true;
+            }
+          }
           return false;
         });
         if (!found) return;
-        openEditor({ existing: found, snap: null, rect: { left: ev.clientX, top: ev.clientY, height: 0 } });
+        openEditor({ existing: found, snap: null, rect: { left: x, top: y, height: 0 } });
       };
       cv.content.addEventListener('click', onContentClick);
       clickHandlers.set(index, onContentClick);

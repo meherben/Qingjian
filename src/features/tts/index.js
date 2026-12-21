@@ -592,16 +592,10 @@ export const ttsFeature = {
      * @returns {{chapterIndex:number, block:number, offset:number, cached?:boolean}|null}
      */
     const selectionHit = () => {
-      let sel = null;
-      try { sel = document.getSelection(); } catch { return null; }
-
-      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-        const range = sel.getRangeAt(0);
-        const found = range.startContainer ? ctx.view.chapterViewContaining(range.startContainer) : null;
-        if (found) {
-          const hit = found.view.locate(range.startContainer, range.startOffset);
-          if (hit) return { chapterIndex: found.index, block: hit.block, offset: hit.offset };
-        }
+      const active = ctx.view.selection();
+      if (active) {
+        const hit = active.view.locate(active.range.startContainer, active.range.startOffset);
+        if (hit) return { chapterIndex: active.index, block: hit.block, offset: hit.offset };
       }
 
       // 选区刚被按钮点掉，用缓存的
@@ -934,12 +928,9 @@ export const ttsFeature = {
     // 记录选区。只存节点和偏移，不做 locate：
     // selectionchange 触发极其频繁，解析成本留到真正点"开始"那一刻
     d.listen(document, 'selectionchange', () => {
-      let sel = null;
-      try { sel = document.getSelection(); } catch { return; }
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
-      const range = sel.getRangeAt(0);
-      if (!range.startContainer) return;
-      lastRange = { node: range.startContainer, offset: range.startOffset, at: Date.now() };
+      const active = ctx.view.selection();
+      if (!active) return;
+      lastRange = { node: active.range.startContainer, offset: active.range.startOffset, at: Date.now() };
     });
 
     d.add(ctx.events.on('tts:play-pause', playPause));

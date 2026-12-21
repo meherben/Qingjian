@@ -478,6 +478,64 @@ el.back.addEventListener('click', async () => {
       ensureChapter,
 
       /**
+       * 当前选区（穿透 Shadow DOM）。
+       * 文档级 getSelection() 会把 Shadow DOM 里的选区重定向到宿主节点，
+       * 拿不到真实的文本节点和偏移，所以优先用 ShadowRoot 自己的选区。
+       * @returns {{range: Range, index: number, view: ChapterView, sel: Selection}|null}
+       */
+      selection() {
+        // Chromium / WebKit：ShadowRoot.getSelection 返回真实节点
+        for (const [index, cv] of mounted) {
+          try {
+            const scoped = cv.root.getSelection && cv.root.getSelection();
+            if (!scoped || scoped.rangeCount === 0 || scoped.isCollapsed) continue;
+            const range = scoped.getRangeAt(0);
+            if (cv.root.contains(range.startContainer) && cv.root.contains(range.endContainer)) {
+              return { range, index, view: cv, sel: scoped };
+            }
+          } catch { /* 继续尝试下一个章节 */ }
+        }
+        // 标准兜底：Selection.getComposedRanges({ shadowRoots })
+        try {
+          const sel = document.getSelection();
+          if (sel && sel.rangeCount > 0 && !sel.isCollapsed && typeof sel.getComposedRanges === 'function') {
+            const roots = Array.from(mounted.values(), (cv) => cv.root);
+            const composed = sel.getComposedRanges({ shadowRoots: roots });
+            if (composed && composed.length) {
+              const sr = composed[0];
+              const range = document.createRange();
+              range.setStart(sr.startContainer, sr.startOffset);
+              range.setEnd(sr.endContainer, sr.endOffset);
+              const found = view.chapterViewContaining(range.startContainer);
+              if (found && found.view.root.contains(range.endContainer)) {
+                return { range, index: found.index, view: found.view, sel };
+              }
+            }
+          }
+        } catch { /* 继续走普通选区 */ }
+        // 普通 DOM 选区（或旧浏览器）
+        try {
+          const sel = document.getSelection();
+          if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+            const range = sel.getRangeAt(0);
+            const found = view.chapterViewContaining(range.startContainer);
+            if (found && found.view.root.contains(range.endContainer)) {
+              return { range, index: found.index, view: found.view, sel };
+            }
+          }
+        } catch { /* noop */ }
+        return null;
+      },
+
+      /** 清掉章节内与文档级选区（Shadow DOM 选区和 document 选区是两套）。 */
+      clearSelection() {
+        try { document.getSelection()?.removeAllRanges(); } catch { /* noop */ }
+        for (const cv of mounted.values()) {
+          try { cv.root.getSelection && cv.root.getSelection().removeAllRanges(); } catch { /* noop */ }
+        }
+      },
+
+      /**
        * 节点 → 它所在的章节视图。
        * 选中文本可能落在任意一个已挂载的 Shadow Root 里，
        * 只有这里知道哪些章节当前是挂着的，所以定位必须由宿主提供。
