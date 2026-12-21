@@ -24,7 +24,7 @@
 import { Disposable } from '../registry.js';
 import { CHANNELS } from '../../render/highlights.js';
 import { buildQueue, indexAtOffset, findResumeIndex, blockTarget } from './queue.js';
-import { EdgeProvider, EDGE_VOICES } from './providers/edge.js';
+import { getProvider } from './providers/index.js';
 import { loadTtsPos, saveTtsPos, clearTtsPos } from '../../platform/db.js';
 
 const SLEEP_CHOICES = [0, 5, 10, 15, 30, 60];
@@ -38,6 +38,18 @@ export const ttsFeature = {
   /** @param {any} ctx */
   async activate(ctx) {
     const d = new Disposable();
+
+    // 火山引擎只保留 3.0：把旧的 1.0 / 2.0 音色设置迁移到默认 3.0 音色
+    try {
+      const s0 = ctx.settings.get();
+      if (s0.ttsProvider === 'volcengine') {
+        const cur = String(s0.ttsVoice || '');
+        if (cur && !/_v3_uranus_bigtts$/i.test(cur)
+          && /(_moon_bigtts|_mars_bigtts|_uranus_bigtts)$/i.test(cur)) {
+          ctx.settings.set({ ttsVoice: getProvider('volcengine').defaultVoice });
+        }
+      }
+    } catch { /* noop */ }
 
     /** @type {any} */
     let provider = null;
@@ -222,32 +234,53 @@ export const ttsFeature = {
     const saveReadingPos = () => Promise.allSettled(ctx.events.emit('progress:capture', posHint()));
 
     // ── 提供方 ──────────────────────────────────────────
+    const currentProviderDef = () => getProvider(ctx.settings.get().ttsProvider);
+
     const voiceFor = () => {
       const s = ctx.settings.get();
-      return EDGE_VOICES.some((v) => v.id === s.ttsVoice) ? s.ttsVoice : EDGE_VOICES[0].id;
+      const def = currentProviderDef();
+      let cur = String(s.ttsVoice || '').trim();
+      // 火山引擎只保留 3.0：旧版 1.0 / 2.0 音色自动回退到默认 3.0 音色
+      if (def.id === 'volcengine' && cur && !/_v3_uranus_bigtts$/i.test(cur)
+        && /(_moon_bigtts|_mars_bigtts|_uranus_bigtts)$/i.test(cur)) {
+        cur = '';
+      }
+      // 非预设值视为自定义音色 ID（设置面板可以手填），刷新下拉时会补进选项
+      return cur || def.defaultVoice;
     };
 
     const refreshVoiceOptions = () => {
       if (!voiceSel) return;
+      const def = currentProviderDef();
       const cur = voiceFor();
       voiceSel.replaceChildren();
-      for (const v of EDGE_VOICES) {
+      const voices = def.voices.slice();
+      if (cur && !voices.some((v) => v.id === cur)) voices.push({ id: cur, label: cur + '（自定义）' });
+      for (const v of voices) {
         const o = document.createElement('option');
         o.value = v.id;
         o.textContent = v.label;
         voiceSel.appendChild(o);
       }
       if (cur) voiceSel.value = cur;
-      voiceSel.title = 'Edge 音色';
+      voiceSel.title = def.fullLabel + ' · 音色';
+    };
+
+    const disposeProvider = () => {
+      if (provider) {
+        try { provider.dispose(); } catch { /* noop */ }
+        provider = null;
+      }
     };
 
     /**
-     * Edge 是唯一的提供方：初始化失败就直接报错。
-     * 不做静默降级——本机没有可降级的本地语音，伪装成功只会让用户以为在念。
+     * 按当前设置创建提供方；初始化失败就直接报错，不做静默降级——
+     * 云服务未配置或不可用时，伪装成功只会让用户以为在念。
      */
     const ensureProvider = async () => {
       if (provider) return provider;
-      const p = new EdgeProvider({ cache: ctx.ttsCache });
+      const def = currentProviderDef();
+      const p = def.create({ cache: ctx.ttsCache, getSettings: () => ctx.settings.get() });
       try {
         await p.init();
       } catch (err) {
@@ -372,9 +405,10 @@ export const ttsFeature = {
           p = await ensureProvider();
         } catch (err) {
           if (id !== runId) return false;
+          const label = currentProviderDef().fullLabel || currentProviderDef().label;
           const msg = String((err && err.message) || err || '未知错误');
-          setStatus('Edge 朗读服务不可用');
-          ctx.ui.toast('Edge 朗读服务不可用：' + msg.slice(0, 60));
+          setStatus(label + ' 朗读服务不可用');
+          ctx.ui.toast(label + ' 朗读服务不可用：' + msg.slice(0, 80));
           return 'fatal';
         }
 
@@ -406,6 +440,15 @@ export const ttsFeature = {
           if (id !== runId) return false;
           currentHandle = null;
           console.warn('[reader] 朗读中断', err);
+          // 鉴权/开通/参数这类致命错误重试和逐句跳过都没有意义，
+          // 否则整章每一句都会再撞一次 401，日志刷屏。
+          if (err && err.fatal) {
+            const label = currentProviderDef().fullLabel || currentProviderDef().label;
+            const msg = String((err && err.message) || err || '未知错误');
+            setStatus(label + ' 朗读失败');
+            ctx.ui.toast(label + '：' + msg.slice(0, 200));
+            return 'fatal';
+          }
         }
       }
       setStatus('这一句朗读失败，已跳过');
@@ -432,7 +475,7 @@ export const ttsFeature = {
 
         const result = await speakItem(item, cv, id);
         if (id !== runId) return;
-        if (result === 'fatal') { stop('Edge 朗读服务不可用'); return; }
+        if (result === 'fatal') { stop((currentProviderDef().fullLabel || currentProviderDef().label) + ' 朗读服务不可用'); return; }
 
         if (pendingSeek !== null) {
           cursor = pendingSeek;
@@ -613,6 +656,22 @@ export const ttsFeature = {
       });
     }
 
+    // 设置面板切换提供方或音色时，同步控制条与提供方实例
+    d.add(ctx.settings.subscribe((patch) => {
+      if ('ttsProvider' in patch) {
+        if (running) stop('已切换朗读服务');
+        disposeProvider();
+        const def = currentProviderDef();
+        const cur = ctx.settings.get().ttsVoice;
+        if (!def.voices.some((v) => v.id === cur)) {
+          ctx.settings.set({ ttsVoice: def.defaultVoice });
+        }
+        refreshVoiceOptions();
+      } else if ('ttsVoice' in patch) {
+        refreshVoiceOptions();
+      }
+    }));
+
     if (sleepSel) {
       for (const m of SLEEP_CHOICES) {
         const o = document.createElement('option');
@@ -730,8 +789,7 @@ export const ttsFeature = {
     d.add(() => {
       stop();
       if (sleepTick) { clearInterval(sleepTick); sleepTick = 0; }
-      if (provider) { try { provider.dispose(); } catch { /* noop */ } }
-      provider = null;
+      disposeProvider();
       hideBar();
     });
 

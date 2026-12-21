@@ -11,8 +11,8 @@
     <div class="brand">青简</div>
     <div class="top-actions">
       <label class="btn primary">
-        导入 EPUB
-        <input type="file" id="file-input" accept=".epub,application/epub+zip" multiple hidden>
+        导入书籍
+        <input type="file" id="file-input" accept=".epub,application/epub+zip,.md,.markdown,text/markdown" multiple hidden>
       </label>
     </div>
   </header>
@@ -20,7 +20,7 @@
   <main id="drop-zone">
     <div id="empty" class="empty hidden">
       <div class="empty-title">书架是空的</div>
-      <div class="empty-sub">把 EPUB 文件拖进来，或者点右上角「导入 EPUB」</div>
+      <div class="empty-sub">把 EPUB 或 Markdown（.md）文件拖进来，或者点右上角「导入书籍」</div>
     </div>
     <div id="grid" class="grid"></div>
   </main>

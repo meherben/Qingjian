@@ -2,14 +2,14 @@
 
 书留在本地，读完即走。
 
-一个本地 EPUB 阅读器扩展。零构建、零依赖，改完代码刷新即可生效。
+一个本地 EPUB / Markdown 阅读器扩展。零构建、零依赖，改完代码刷新即可生效。
 
 ## 安装
 
 1. 打开 `chrome://extensions/`
 2. 右上角打开「开发者模式」
 3. 点「加载已解压的扩展程序」，选中本目录
-4. 点工具栏图标打开书架，拖入 `.epub` 文件
+4. 点工具栏图标打开书架，拖入 `.epub`、`.md` 文件
 
 > **不要把本目录放进 `UserData\Default\Extensions\`。**
 > 那是 Chrome 自己的安装目录，它的扩展垃圾回收器会清理其中没有登记在案的目录，
@@ -42,6 +42,8 @@ src/
     xml.js          容错 XML 解析（Worker 可用）
     zip.js          中央目录 + DecompressionStream 解压
     epub.js         container → OPF → spine / manifest / TOC
+    markdown.js     Markdown 子集渲染 + 按标题切章
+    md-book.js      把一份 .md 伪装成"一本书"（同形的 has/readText/read）
     anchor.js       文本锚点：跨字号、跨版本恢复阅读位置
     text.js         规范化、分句、哈希
     events.js       事件总线
@@ -63,7 +65,7 @@ src/
       index.js        播放循环、起点、断点、定时、失败处理
       queue.js        章节 → 句子队列（偏移与正文同基准）
       cache.js        音频缓存（字节预算 + LRU）
-      providers/      edge（唯一提供方，在线）
+      providers/      edge / volcengine / tencent / aliyun 四个提供方 + 注册表
       secgec.js       Edge 握手令牌
   workers/
     parser.worker.js
@@ -76,6 +78,18 @@ src/
 **章节虚拟滚动**（`render/virtualizer.js`）
 每章有一个常驻槽位。已挂载的槽位高度由内容决定，未挂载的用上次测得的高度占位，
 所以总高度始终是真实值的近似，滚动条稳定，DOM 节点数只与可见章数量相关。
+
+**Markdown**（`core/markdown.js` + `core/md-book.js`）
+没有第二条渲染路径。worker 打开文件时按魔数分流（`PK\x03\x04` 是 EPUB，否则当 Markdown），
+Markdown 走 `createMarkdownBook()` 返回一个与 `openZip()` 同形的对象——
+只要 `has() / readText() / read()` 三个方法在，上层从 spine 到虚拟滚动全部原样复用。
+章节在打开时就渲染成 HTML 存内存（一份 md 撑死几 MB），正文按 `#`（无 `#` 时按 `##`）切，
+切点前的内容（书名页、前言）单独成章。
+渲染的是刻意小的子集：标题、段落、围栏代码、引用、可嵌套列表、分隔线、管道表格、
+YAML front matter（只取 title/author/language/date），行内 `code`/粗/斜/删除/高亮/链接/图片/自动链接/反斜杠转义。
+中文段落的软换行不补空格（判断换行两侧字符是否为 CJK），英文照常补，
+否则中文写作里"一句话一行"的写法会在段中撒满空隙。
+没有内嵌资源的说法：`read()` 直接抛错，相对路径的图片会被渲染层的既有逻辑当作取不到资源摘掉。
 
 **阅读位置**（`core/anchor.js`）
 不用 EPUB CFI——它依赖原文档节点路径，一旦清洗改动了 DOM 就全废。
@@ -93,13 +107,21 @@ CSS Custom Highlight API，注册 Range 而不插入节点。
 
 **朗读**（`features/tts/`）
 提供方接口很窄：`speak()` 返回带 `done / pause / resume / cancel` 的句柄。
-只有一个提供方（微软 Edge，在线）：初始化失败或合成失败时提示用户，
-失败句重试一次，仍失败就跳过该句——不做静默降级，避免"看起来在读、其实没声音"。
-当前句和当前词都用高亮画，**朗读过程中不改动正文 DOM**。
+所有提供方共用 `providers/base.js` 的缓存、预取、解码和 Web Audio 播放链路，
+只实现 `_request(text, opts)` 一个远端合成请求；在设置面板的「朗读」里切换提供方并填写各自的凭据。
 
-Edge 提供方需要 `Sec-MS-GEC` 令牌（`secgec.js`，微软定制的 SHA-256 + 64 位混流器），
-以及 `Edg/143` 的 UA——后者由 background 的 declarativeNetRequest 规则改写，
-因为扩展页无法给自己的 WebSocket 设置请求头。
+当前支持四个提供方：
+
+| 提供方 | 接口 | 需要的凭据 | 备注 |
+|---|---|---|---|
+| 微软 Edge | 私有 WebSocket（`secgec.js` + `Edg/143` UA） | 无 | 支持逐词高亮，需要 background 的 DNR 改写 UA / Origin |
+| 火山引擎 | `POST https://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming`（仅豆包语音合成大模型 3.0） | 新版控制台 API Key | 使用 3.0 音色（`*_v3_uranus_bigtts`），JSONL 流式拼接 mp3；仅填 API Key，旧版 1.0 / 2.0 模型与旧版 AppID / Token 鉴权已移除 |
+| 腾讯云 | `POST https://tts.tencentcloudapi.com`（TextToVoice） | SecretId、SecretKey（Region 默认 `ap-guangzhou`） | 扩展页本地用 Web Crypto 做 TC3-HMAC-SHA256 签名 |
+| 阿里云 | `GET {endpoint}/stream/v1/tts`（NLS RESTful） | AppKey，并填 Token 或 AccessKey | 有 AccessKey 时自动调用 CreateToken 换取 Token 并缓存到过期前 |
+
+云服务初始化失败或合成失败时提示用户，失败句重试一次，仍失败就跳过该句——不做静默降级，避免"看起来在读、其实没声音"。
+当前句和当前词都用高亮画，**朗读过程中不改动正文 DOM**；云端提供方没有词边界元数据时只保留整句高亮。
+所有凭据只保存在本机 IndexedDB，发送目标仅限用户选择的语音服务。
 
 朗读的七件事各有落点：
 
@@ -163,12 +185,18 @@ Esc 只收浮层，不关侧栏。放在顶栏而不是侧栏，是因为开合�
 - Edge 朗读依赖微软未公开的私有协议，**随时可能失效**。
   失效表现为 WebSocket 握手 403，届时更新 `secgec.js` 的算法和 `CHROMIUM_VERSION`。
   失效时朗读会停止并提示，不再有本地语音兜底。
+- 火山引擎 / 腾讯云 / 阿里云朗读都需要先在设置面板填写各自的凭据；
+  三者都是在线服务，单句文本会发送到对应云厂商。没有本地离线语音兜底。
+- 云端提供方只返回整句音频，不做逐词时间戳，因此逐词高亮仅 Edge 支持（其余高亮当前句）。
 - 脚注识别靠 `epub:type` / `role` / `class` 的语义标记。
   既没标语义、又没放 `<aside>` 的脚注会被当正文念出来——
   这时在设置里关掉「跳过脚注」也不会更糟，但没法更准。
 - 音频缓存按"音色|语速|文本"为键，同一本书换语速会重新合成一遍。
 - 不支持 zip64 的 EPUB（会在导入时明确报错，不会读出错数据）。
 - 竖排、固定版式（fixed-layout）的 EPUB 未适配。
+- Markdown 只按单文件导入：相对路径的图片、外链的 `.md` 引用都解析不到，图片只剩说明文字；
+  setext 标题（`===` 下划线）、脚注、HTML 混排也都不支持，遇到时按普通文本输出。
+  不支持多文件导入的单文件即一本书，没有"整目录导入"这回事。
 - 从旧版 Beautiful Epub Reader 迁移数据需要额外写导出/导入，本版未包含。
 
 ## 下一步

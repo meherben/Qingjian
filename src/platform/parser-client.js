@@ -50,9 +50,10 @@ function call(type, payload, transfer = []) {
 /**
  * 打开一本书。buffer 会被转移给 Worker（主线程不再持有副本）。
  * @param {ArrayBuffer} buffer
+ * @param {string} [name] 文件名。Markdown 书籍没有内嵌标题时用它兜底书名
  */
-export function open(buffer) {
-  return call('open', { buffer }, [buffer]);
+export function open(buffer, name = '') {
+  return call('open', { buffer, name }, [buffer]);
 }
 
 /**

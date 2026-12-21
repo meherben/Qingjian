@@ -10,6 +10,7 @@
 
 import { openZip } from '../core/zip.js';
 import { parseEpub } from '../core/epub.js';
+import { createMarkdownBook, isZipBuffer } from '../core/md-book.js';
 import { htmlToText, searchChapters } from '../core/search.js';
 
 /** @type {Awaited<ReturnType<typeof openZip>>|null} */
@@ -46,8 +47,15 @@ self.onmessage = async (ev) => {
   try {
     switch (type) {
       case 'open': {
-        zip = await openZip(ev.data.buffer);
-        book = await parseEpub(zip);
+        // EPUB 是 zip，Markdown 是纯文本——靠魔数区分，不信任扩展名
+        if (isZipBuffer(ev.data.buffer)) {
+          zip = await openZip(ev.data.buffer);
+          book = await parseEpub(zip);
+        } else {
+          const md = createMarkdownBook(ev.data.buffer, ev.data.name || '');
+          zip = md;
+          book = md.book;
+        }
         textCache.clear();
         reply({
           meta: book.meta,

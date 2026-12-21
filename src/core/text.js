@@ -44,7 +44,7 @@ const SENTENCE_END = /([。！？…]|[.!?](?=\s|$))["'”’）)]*/g;
  * @param {number} [maxLen]
  * @returns {Array<{text:string, start:number, end:number}>}
  */
-export function splitSentences(text, maxLen = 180) {
+export function splitSentences(text, maxLen = 140) {
   /** @type {Array<{text:string, start:number, end:number}>} */
   const out = [];
   let cursor = 0;

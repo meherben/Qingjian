@@ -7,6 +7,8 @@
 
 import { Disposable } from './registry.js';
 import { THEMES } from '../render/theme.js';
+import { PROVIDERS } from './tts/providers/index.js';
+import { ALIYUN_ENDPOINTS } from './tts/providers/aliyun.js';
 
 /** 这些项一变，已测的章节高度就全部作废 */
 const HEIGHT_AFFECTING = new Set(['fontSize', 'lineHeight', 'fontFamily', 'paragraphGap', 'indent', 'maxWidth']);
@@ -103,11 +105,137 @@ export const settingsFeature = {
 
       // ── 朗读 ──
       const ttsGroup = group('朗读');
+      const rawPid = ctx.settings.get().ttsProvider;
+      const pid = PROVIDERS[rawPid] ? rawPid : 'edge';
+
+      const provRow = document.createElement('div');
+      provRow.className = 'seg-row';
+      for (const def of Object.values(PROVIDERS)) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'seg' + (pid === def.id ? ' active' : '');
+        b.textContent = def.label;
+        b.title = def.fullLabel;
+        b.addEventListener('click', () => {
+          if ((ctx.settings.get().ttsProvider || 'edge') === def.id) return;
+          ctx.settings.set({ ttsProvider: def.id, ttsVoice: def.defaultVoice });
+          render(container);
+        });
+        provRow.appendChild(b);
+      }
+      ttsGroup.appendChild(provRow);
 
       const provNote = document.createElement('div');
       provNote.className = 'setting-note';
-      provNote.textContent = '提供方：微软 Edge（在线）';
+      provNote.textContent = {
+        edge: '无需配置。仅朗读时会把当前句发给微软语音服务合成。',
+        volcengine: '只使用豆包语音合成大模型 3.0。填写新版控制台 API Key，并选择 3.0 音色；需在控制台开通「豆包语音合成模型 3.0」且账号有权使用所选音色。',
+        tencent: '在腾讯云控制台开通语音合成，填写 SecretId / SecretKey；密钥只保存在本机浏览器。',
+        aliyun: '填写 AppKey，并填 Token 或 AccessKey（AccessKey 会自动换取 Token 并缓存）。',
+      }[pid];
       ttsGroup.appendChild(provNote);
+
+      const inputRow = (labelText, key, opt = {}) => {
+        const wrap = document.createElement('label');
+        wrap.className = 'setting-field';
+        const span = document.createElement('span');
+        span.textContent = labelText;
+        const input = document.createElement('input');
+        input.type = opt.type || 'text';
+        input.value = ctx.settings.get()[key] || '';
+        input.placeholder = opt.placeholder || '';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.addEventListener('change', () => {
+          ctx.settings.set({ [key]: input.value.trim() });
+        });
+        wrap.append(span, input);
+        return wrap;
+      };
+
+      const selectRow = (labelText, key, options) => {
+        const wrap = document.createElement('label');
+        wrap.className = 'setting-field';
+        const span = document.createElement('span');
+        span.textContent = labelText;
+        const sel = document.createElement('select');
+        const cur = ctx.settings.get()[key] || options[0].id;
+        const opts = options.slice();
+        if (cur && !opts.some((o) => o.id === cur)) opts.push({ id: cur, label: cur + '（自定义）' });
+        for (const o of opts) {
+          const op = document.createElement('option');
+          op.value = o.id;
+          op.textContent = o.label;
+          sel.appendChild(op);
+        }
+        sel.value = cur;
+        sel.addEventListener('change', () => ctx.settings.set({ [key]: sel.value }));
+        wrap.append(span, sel);
+        return wrap;
+      };
+
+      const fields = document.createElement('div');
+      fields.className = 'setting-fields';
+      if (pid === 'volcengine') {
+        fields.append(
+          inputRow('API Key（新版控制台）', 'ttsVolcApiKey', { type: 'password', placeholder: '新版豆包语音控制台 → API Key 管理' }),
+          selectRow('音色（3.0）', 'ttsVoice', PROVIDERS.volcengine.voices)
+        );
+      } else if (pid === 'tencent') {
+        fields.append(
+          inputRow('SecretId', 'ttsTencentSecretId', { placeholder: '腾讯云 API 密钥 SecretId' }),
+          inputRow('SecretKey', 'ttsTencentSecretKey', { type: 'password', placeholder: '腾讯云 API 密钥 SecretKey' }),
+          inputRow('Region', 'ttsTencentRegion', { placeholder: 'ap-guangzhou' }),
+          inputRow('音色 ID（可自定义）', 'ttsVoice', { placeholder: '1001' })
+        );
+      } else if (pid === 'aliyun') {
+        fields.append(
+          inputRow('AppKey', 'ttsAliAppKey', { placeholder: '智能语音交互项目 AppKey' }),
+          inputRow('Token（可留空）', 'ttsAliToken', { type: 'password', placeholder: '已有 Token 可直接填这里' }),
+          inputRow('AccessKey ID（可选）', 'ttsAliAccessKeyId', { placeholder: '用于自动换取 Token' }),
+          inputRow('AccessKey Secret（可选）', 'ttsAliAccessKeySecret', { type: 'password', placeholder: '用于自动换取 Token' }),
+          selectRow('服务地域', 'ttsAliEndpoint', ALIYUN_ENDPOINTS),
+          inputRow('音色 ID（可自定义）', 'ttsVoice', { placeholder: 'xiaoyun' })
+        );
+      }
+      if (fields.childElementCount) ttsGroup.appendChild(fields);
+
+      // 测试按钮：用当前填写的凭据与音色实际合成一句短文本
+      const testRow = document.createElement('div');
+      testRow.className = 'setting-test-row';
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'setting-test-btn';
+      testBtn.textContent = '测试朗读服务';
+      const testStatus = document.createElement('span');
+      testStatus.className = 'setting-test-status';
+      testStatus.textContent = '用当前凭据和音色合成一句测试文本';
+      testBtn.addEventListener('click', async () => {
+        testBtn.disabled = true;
+        testStatus.className = 'setting-test-status';
+        testStatus.textContent = '正在测试，请稍候…';
+        const def = PROVIDERS[pid];
+        const cur = ctx.settings.get();
+        const voice = String(cur.ttsVoice || '').trim() || def.defaultVoice;
+        const rate = Number(cur.ttsRate) || 0;
+        let p = null;
+        try {
+          p = def.create({ cache: null, getSettings: () => ctx.settings.get() });
+          await p.init();
+          const result = await p.test({ voice, rate });
+          const kb = Math.max(1, Math.round((result.blob.size || 0) / 1024));
+          testStatus.className = 'setting-test-status ok';
+          testStatus.textContent = '可用：测试音频 ' + kb + ' KB（' + def.fullLabel + '）';
+        } catch (err) {
+          testStatus.className = 'setting-test-status err';
+          testStatus.textContent = '不可用：' + String((err && err.message) || err || '未知错误');
+        } finally {
+          testBtn.disabled = false;
+          if (p) { try { p.dispose(); } catch { /* noop */ } }
+        }
+      });
+      testRow.append(testBtn, testStatus);
+      ttsGroup.appendChild(testRow);
 
       const skipRow = document.createElement('div');
       skipRow.className = 'seg-row';

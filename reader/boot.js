@@ -311,7 +311,9 @@ el.back.addEventListener('click', async () => {
     applySettings(settings);
 
     const buffer = await db.loadBookFile(bookId);
-    const bookData = await parser.open(buffer);
+    // 书名兜底：Markdown 可能一个标题都没有，只能靠导入时记下的书名
+    const record = await db.get('books', bookId).catch(() => null);
+    const bookData = await parser.open(buffer, record ? record.title : '');
 
     const book = {
       id: bookId,

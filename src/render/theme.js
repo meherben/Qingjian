@@ -55,8 +55,23 @@ export const DEFAULT_SETTINGS = {
   paragraphGap: 0.9,
   indent: 2,
   maxWidth: 720,
+  /** 朗读提供方：edge | volcengine | tencent | aliyun */
+  ttsProvider: 'edge',
+  /** 当前提供方的音色 ID；切换提供方后回到该提供方默认音色 */
   ttsVoice: 'zh-CN-XiaoxiaoNeural',
   ttsRate: 0,
+  /** 火山引擎（豆包语音） */
+  ttsVolcApiKey: '',
+  /** 腾讯云语音合成（TC3-HMAC-SHA256） */
+  ttsTencentSecretId: '',
+  ttsTencentSecretKey: '',
+  ttsTencentRegion: 'ap-guangzhou',
+  /** 阿里云智能语音交互（NLS） */
+  ttsAliAppKey: '',
+  ttsAliToken: '',
+  ttsAliAccessKeyId: '',
+  ttsAliAccessKeySecret: '',
+  ttsAliEndpoint: 'https://nls-gateway-cn-shanghai.aliyuncs.com',
   /** 朗读时跳过脚注、注释、页眉页脚这类"看着有用、念出来很吵"的内容 */
   ttsSkipNotes: true,
   /** 音频缓存上限（MB） */

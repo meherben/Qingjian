@@ -47,13 +47,14 @@ function hashText(s) {
 }
 
 /**
- * 缓存键。把音色、语速、文本长度都编进去，换任一维度都不会误命中。
+ * 缓存键。把提供方、音色、语速、文本长度都编进去，换任一维度都不会误命中。
+ * @param {string} provider
  * @param {string} voice
  * @param {number} rate
  * @param {string} text
  */
-export function cacheKey(voice, rate, text) {
-  return voice + '|' + Math.round((rate || 0) * 100) + '|' + text.length + '|' + hashText(text);
+export function cacheKey(provider, voice, rate, text) {
+  return provider + '|' + voice + '|' + Math.round((rate || 0) * 100) + '|' + text.length + '|' + hashText(text);
 }
 
 export class TtsCache {

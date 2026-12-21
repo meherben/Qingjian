@@ -14,7 +14,7 @@
 ## 简短描述（商店 132 字符以内）
 
 ```
-完全本地运行的 EPUB 阅读器：分章虚拟滚动、全文搜索、标注、Edge 朗读。书籍与进度只留在你的浏览器里。
+完全本地运行的 EPUB / Markdown 阅读器：分章虚拟滚动、全文搜索、标注，支持 Edge / 火山 / 腾讯云 / 阿里云朗读。
 ```
 
 ## 详细描述（中文）
@@ -32,7 +32,7 @@
 Worker 扫全书做全文搜索，结果按章节分组，回车或 ↓ 连续跳转；整章命中同时点亮，当前一处加深。
 
 【听得下去】
-接入微软 Edge 的在线语音，逐句朗读、逐词高亮，支持断点续读、睡眠定时、0.5–1.6 倍语速。音频缓存在本地，重复听不重复合成。
+支持微软 Edge、火山引擎、腾讯云、阿里云语音合成。逐句朗读，Edge 支持逐词高亮，支持断点续读、睡眠定时、0.5–1.6 倍语速。音频缓存在本地，重复听不重复合成。
 
 【顺手】
 目录树自动跟随当前位置，可固定常驻；设置抽屉浮在正文之上，开合不会让正文重新排版。常用操作都有快捷键。
@@ -71,11 +71,14 @@ Qingjian is a local-first EPUB reader for Chrome. No account, no upload, no anal
 | `unlimitedStorage` | 书籍正文与朗读音频缓存体积较大，默认配额不够 |
 | `declarativeNetRequest` | 仅为朗读服务的 WebSocket 握手改写 UA（扩展页无法给自己的请求设置请求头） |
 | `host_permissions: wss://speech.platform.bing.com/*` | 连接微软 Edge 在线语音服务做朗读 |
+| `host_permissions: https://voice.cn-beijing.volces.com/*` | 调用火山引擎豆包语音合成大模型 3.0 接口（可选朗读提供方） |
+| `host_permissions: https://tts.tencentcloudapi.com/*` | 调用腾讯云语音合成接口（可选朗读提供方） |
+| `host_permissions: https://nls-gateway-*.aliyuncs.com/*`、`https://nls-meta.cn-shanghai.aliyuncs.com/*` | 调用阿里云智能语音交互合成与 Token 接口（可选朗读提供方） |
 
 ## 数据使用声明（隐私标签勾选依据）
 
 - 书籍文件、阅读进度、标注、设置：仅存储在本地 IndexedDB，不上传。
-- 朗读开启时：当前朗读的文本片段会发送到 `speech.platform.bing.com` 用于合成音频。这是唯一的数据外发路径，用户可随时关闭朗读。
+- 朗读开启时：当前朗读的文本片段会发送到用户在设置中选择的朗读提供方（微软 `speech.platform.bing.com` / 火山引擎 / 腾讯云 / 阿里云）用于合成音频。这是唯一的数据外发路径，用户可随时切换或关闭朗读。
 - 不收集个人身份信息，不含分析、广告或第三方追踪代码。
 
 ## 发布前检查

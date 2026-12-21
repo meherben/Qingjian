@@ -23,12 +23,15 @@ function toast(msg) {
   toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2800);
 }
 
+/** 能导入的文件：EPUB 与 Markdown（含 .markdown 长后缀） */
+const ACCEPTED = /\.(epub|md|markdown|mdown|mkd)$/i;
+
 /**
  * 用文件名生成稳定 id，重复导入同一本书会覆盖而不是堆副本。
  * @param {File} file
  */
 function idFor(file) {
-  const base = file.name.replace(/\.epub$/i, '');
+  const base = file.name.replace(ACCEPTED, '');
   let h = 0x811c9dc5;
   const key = base + ':' + file.size;
   for (let i = 0; i < key.length; i++) {
@@ -42,8 +45,8 @@ function idFor(file) {
  * @param {File} file
  */
 async function importFile(file) {
-  if (!/\.epub$/i.test(file.name)) {
-    toast('跳过非 EPUB 文件：' + file.name);
+  if (!ACCEPTED.test(file.name)) {
+    toast('跳过不支持的文件：' + file.name + '（只支持 .epub / .md）');
     return;
   }
   const id = idFor(file);
@@ -54,7 +57,8 @@ async function importFile(file) {
 
     // 复制一份给解析器（会被 transfer 走），原 buffer 留着入库
     const forParse = buffer.slice(0);
-    const parsed = await parser.open(forParse);
+    // 带上文件名：Markdown 没有内嵌标题时，书名只能从这里来
+    const parsed = await parser.open(forParse, file.name);
 
     let cover = null;
     if (parsed.meta.coverHref) {
