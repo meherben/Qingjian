@@ -591,14 +591,19 @@ el.back.addEventListener('click', async () => {
             else cv.gotoPage(0);
           }
         } else {
-          // 大章节开着块级懒渲染（content-visibility: auto）：被跳过的块只有占位高度，
-          // 锚点的 getBoundingClientRect 要么是 0×0、要么是占位坐标，按它算落点会偏出去很远。
-          // 先挂起懒渲染拿到真实排版高度，落位后再恢复。
-          const lazySuspended = !!(cv && cv.suspendLazy && cv.content.classList.contains('lazy-blocks'));
+          // 滚动模式。
+          // ① 大章节开着块级懒渲染（content-visibility: auto）：被跳过的块只有占位高度，
+          //    锚点的 getBoundingClientRect 要么是 0×0、要么是占位坐标，按它算落点会偏出去很远。
+          //    所以跳锚点前先挂起懒渲染拿到真实排版高度，落位后再恢复。
+          // ② 落位后缓冲区里的邻居章才会陆续挂载、量出真实高度（估计值只有 900px，真章动辄几万像素），
+          //    offsets[target] 一变，正文就在 scrollTop 不动的情况下被整段推走——整章跳转没有锚点可依，
+          //    就会停到别的章去（目录点"第二部分"却落在第一部分）。所以落位后要盯几帧重新对准。
+          const useAnchor = !!(anchor && cv);
+          const lazySuspended = !!(useAnchor && cv.suspendLazy && cv.content.classList.contains('lazy-blocks'));
           if (lazySuspended) cv.suspendLazy(true);
 
           let top = virtualizer.offsets[target] || 0;
-          if (anchor && cv) {
+          if (useAnchor) {
             const scrollerRect = el.scroller.getBoundingClientRect();
             const hostRect = cv.host.getBoundingClientRect();
             const hostTop = hostRect.top - scrollerRect.top + el.scroller.scrollTop;
@@ -610,27 +615,28 @@ el.back.addEventListener('click', async () => {
           }
           el.scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
 
-          if (anchor && cv) {
-            // 落位后锚点已进视口（块真正渲染出来），但缓冲区的邻居章还会补量高度把正文推走。
-            // 和 restoreAnchor 一样盯几帧，按锚点的实测位置纠回来。
-            let stable = 0;
-            for (let i = 0; i < 8; i++) {
-              await new Promise((r) => requestAnimationFrame(r));
-              if (i === 1 && lazySuspended) cv.suspendLazy(false);
+          let stable = 0;
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => requestAnimationFrame(r));
+            if (i === 1 && lazySuspended) cv.suspendLazy(false);
+            let delta;
+            if (useAnchor) {
+              // 锚点条目：锚点已进视口（块真正渲染出来），按它的实测视口位置纠偏
               const r = anchor.getBoundingClientRect();
               if (!r.height && !r.width) break; // 还没渲染出来，不能拿空矩形纠偏
-              const delta = r.top - el.scroller.getBoundingClientRect().top - 10;
-              if (Math.abs(delta) < 2) {
-                if (++stable >= 2) break;
-              } else {
-                stable = 0;
-                el.scroller.scrollBy({ top: delta, behavior: 'auto' });
-              }
+              delta = r.top - el.scroller.getBoundingClientRect().top - 10;
+            } else {
+              // 整章条目：按最新的 offsets[target] 重新对准
+              delta = (virtualizer.offsets[target] || 0) - el.scroller.scrollTop;
             }
-            if (lazySuspended) cv.suspendLazy(false);
-          } else if (lazySuspended) {
-            cv.suspendLazy(false);
+            if (Math.abs(delta) < 2) {
+              if (++stable >= 3) break;
+            } else {
+              stable = 0;
+              el.scroller.scrollBy({ top: delta, behavior: 'auto' });
+            }
           }
+          if (lazySuspended) cv.suspendLazy(false);
         }
 
         lastChapter = target;
