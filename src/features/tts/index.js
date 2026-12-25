@@ -87,7 +87,6 @@ export const ttsFeature = {
     let sleepTick = 0;
     /** 读完当前章自动停止 */
     let stopAtChapterEnd = false;
-    let exporting = false;
 
     // 断点
     /** @type {any} */
@@ -996,131 +995,6 @@ export const ttsFeature = {
       else start();
     };
 
-    const downloadBlob = (name, blob) => {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 3000);
-    };
-
-    const buildWav = (buffers, channels, sampleRate, totalFrames) => {
-      const dataSize = totalFrames * channels * 2;
-      const ab = new ArrayBuffer(44 + dataSize);
-      const view = new DataView(ab);
-      const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
-      writeStr(0, 'RIFF');
-      view.setUint32(4, 36 + dataSize, true);
-      writeStr(8, 'WAVE');
-      writeStr(12, 'fmt ');
-      view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true);
-      view.setUint16(22, channels, true);
-      view.setUint32(24, sampleRate, true);
-      view.setUint32(28, sampleRate * channels * 2, true);
-      view.setUint16(32, channels * 2, true);
-      view.setUint16(34, 16, true);
-      writeStr(36, 'data');
-      view.setUint32(40, dataSize, true);
-      let frameOff = 0;
-      for (const rec of buffers) {
-        const buf = rec.buf;
-        const chData = [];
-        for (let c = 0; c < channels; c++) chData.push(buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)));
-        for (let i = 0; i < buf.length; i++) {
-          for (let c = 0; c < channels; c++) {
-            const sample = Math.max(-1, Math.min(1, chData[c][i]));
-            view.setInt16(44 + ((frameOff + i) * channels + c) * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
-          }
-        }
-        frameOff += buf.length;
-      }
-      return new Blob([ab], { type: 'audio/wav' });
-    };
-
-    /** 导出当前章节为 WAV（解码后拼接 PCM）与逐句时间戳 JSON */
-    const exportChapterAudio = async () => {
-      if (exporting) return;
-      if (offlineMode()) {
-        ctx.ui.toast('离线音频模式下不需要再导出，请先在「设置 → 朗读」切回在线语音');
-        return;
-      }
-      const idx = ctx.view.currentIndex();
-      const exportBtn = bar ? bar.querySelector('[data-act="export"]') : null;
-      exporting = true;
-      if (exportBtn instanceof HTMLButtonElement) exportBtn.disabled = true;
-      if (running) stop('已停止，准备导出');
-      showBar();
-      let ac = null;
-      try {
-        const cv = await ctx.view.ensureChapter(idx);
-        if (!cv) throw new Error('当前章节尚未就绪');
-        const q = buildQueue(cv, { skipNotes: skipNotes() });
-        if (!q.length) throw new Error('本章没有可导出的文字');
-        const p = await ensureProvider();
-        const opts = voiceOpts();
-        const AudioCtor = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtor) throw new Error('当前浏览器不支持音频解码');
-        ac = new AudioCtor();
-        const buffers = [];
-        const sentences = [];
-        let acc = 0;
-        for (let i = 0; i < q.length; i++) {
-          setStatus('导出中：合成 ' + (i + 1) + '/' + q.length);
-          const res = await p.synthesize(q[i].text, opts);
-          const ab2 = await res.blob.arrayBuffer();
-          const buf = await ac.decodeAudioData(ab2.slice(0));
-          buffers.push({ buf, item: q[i] });
-          sentences.push({
-            index: i,
-            chapterIndex: idx,
-            block: q[i].block,
-            start: q[i].start,
-            end: q[i].end,
-            text: q[i].text,
-            startMs: Math.round(acc * 1000),
-            endMs: Math.round((acc + buf.duration) * 1000),
-          });
-          acc += buf.duration;
-        }
-        if (!buffers.length) throw new Error('没有合成出音频');
-        setStatus('正在生成 WAV…');
-        const channels = buffers.reduce((m, b) => Math.max(m, b.buf.numberOfChannels), 1);
-        const sampleRate = buffers[0].buf.sampleRate;
-        const totalFrames = buffers.reduce((n, b) => n + b.buf.length, 0);
-        const wav = buildWav(buffers, channels, sampleRate, totalFrames);
-        const safe = String(ctx.book.meta.title || 'book').replace(/[\\/:*?"<>|]/g, '_');
-        const base = safe + '-第' + (idx + 1) + '章';
-        downloadBlob(base + '.wav', wav);
-        const entry = ctx.book.toc.find((t) => t.chapterIndex === idx);
-        const meta = {
-          book: { id: ctx.book.id, title: ctx.book.meta.title, creator: ctx.book.meta.creator || '' },
-          chapter: { index: idx, title: (entry && entry.label) || ('第 ' + (idx + 1) + ' 章') },
-          voice: opts.voice,
-          rate: opts.rate,
-          volume: opts.volume,
-          pitch: opts.pitch,
-          sampleRate,
-          durationMs: Math.round(acc * 1000),
-          exportedAt: new Date().toISOString(),
-          sentences,
-        };
-        downloadBlob(base + '.json', new Blob([JSON.stringify(meta, null, 2)], { type: 'application/json;charset=utf-8' }));
-        setStatus('已导出 WAV 与时间戳');
-        ctx.ui.toast('已导出本章音频与时间戳');
-      } catch (err) {
-        console.warn('[reader] 导出音频失败', err);
-        setStatus('导出失败');
-        ctx.ui.toast('导出失败：' + String((err && err.message) || err).slice(0, 120));
-      } finally {
-        exporting = false;
-        if (exportBtn instanceof HTMLButtonElement) exportBtn.disabled = false;
-        if (ac) { try { ac.close(); } catch { /* noop */ } }
-      }
-    };
 
     // ── 控制条绑定 ──────────────────────────────────────
     if (rateSel) {
@@ -1221,9 +1095,6 @@ export const ttsFeature = {
             break;
           case 'resume':
             resumeSaved();
-            break;
-          case 'export':
-            exportChapterAudio();
             break;
           case 'close':
             stop();

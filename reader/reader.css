@@ -1324,22 +1324,6 @@ html[data-view-mode="paged"] #scroller::-webkit-scrollbar { display: none; }
   text-overflow: ellipsis;
 }
 
-/* ── 朗读导出按钮 ───────────────────────────── */
-.tts-export {
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--r-border);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--r-text);
-  font-family: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.tts-export:hover:not(:disabled) { background: var(--r-border); }
-.tts-export:disabled { opacity: .45; cursor: default; }
-
 /* ── 整本音频导出抽屉（.ae-*） ───────────────── */
 .ae-root {
   display: flex;

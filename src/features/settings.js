@@ -232,7 +232,7 @@ export const settingsFeature = {
         volcengine: '只使用豆包语音合成大模型 3.0。填写新版控制台 API Key，并选择 3.0 音色；需在控制台开通「豆包语音合成模型 3.0」且账号有权使用所选音色。',
         tencent: '在腾讯云控制台开通语音合成，填写 SecretId / SecretKey；密钥只保存在本机浏览器。',
         aliyun: '填写 AppKey，并填 Token 或 AccessKey（AccessKey 会自动换取 Token 并缓存）。',
-        offline: '使用「转音频」导出的整本 ZIP，或朗读条「导出」的单章 WAV + JSON；导入后完全离线播放，不联网。',
+        offline: '使用「转音频」导出的整本 ZIP，或单章 WAV + JSON（一次可选择多章）；导入后完全离线播放，不联网。',
       }[pid];
       ttsGroup.appendChild(provNote);
 
@@ -313,7 +313,7 @@ export const settingsFeature = {
           try {
             const rec = await getOfflineBook(ctx.book.id);
             if (!rec || !Array.isArray(rec.chapters) || !rec.chapters.length) {
-              info.textContent = '本书还没有导入离线音频。可导入「转音频」导出的整本 ZIP，或朗读条导出的单章 WAV + JSON。';
+              info.textContent = '本书还没有导入离线音频。可导入「转音频」导出的整本 ZIP，或单章 WAV + JSON（每章一对 .wav/.mp3 与 .json）。';
               removeBtn.disabled = true;
               return;
             }

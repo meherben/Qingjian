@@ -1,5 +1,5 @@
 /**
- * 离线音频导入：把「转音频」导出的整本 ZIP，或朗读条「导出」的单章 WAV + JSON
+ * 离线音频导入：把「转音频」导出的整本 ZIP，或单章 WAV + JSON
  * 解析并写入离线音频库。
  *
  * 追求效率：整包读进内存直接解析（不流式），时间戳与音频一次性入库。
@@ -291,7 +291,7 @@ function findAudioFor(jsonFile, json, audiosByName) {
 }
 
 /**
- * 导入朗读条「导出」产出的单章 WAV + JSON（可一次选多对）。
+ * 导入单章 WAV + JSON（可一次选多对）。
  * @param {FileList|File[]} files
  * @param {{bookId:string, title:string, creator?:string}} target
  * @param {{allowMismatch?:boolean}} [opt]
