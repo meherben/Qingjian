@@ -49,7 +49,8 @@ src/
     events.js       事件总线
   platform/         唯一允许出现 chrome.* / IndexedDB 的地方
     db.js           单一 IndexedDB 仓储（books / files / progress /
-                    annotations / settings / tts / ttsMeta / ttsBlob）
+                    annotations / settings / tts / ttsMeta / ttsBlob /
+                    exportTasks / exportChunks / exportChapters）
     parser-client.js Worker 客户端
     capability.js   特性探测
   render/           正文渲染
@@ -64,6 +65,7 @@ src/
     notes.js        标注与笔记（选区工具条、多色高亮、编辑浮层、侧栏、导出 MD/JSON）
     footnotes.js    脚注预览浮层 + 插图灯箱
     tts/            朗读
+      export/       整本音频导出（转音频抽屉、逐句合成、章节合并、ZIP 打包）
       index.js        播放循环、起点、断点、定时、失败处理
       queue.js        章节 → 句子队列（偏移与正文同基准）
       cache.js        音频缓存（字节预算 + LRU）
@@ -200,6 +202,20 @@ Worker 与主线程共用 `core/search.js` 的 `compileSearch/findMatches`，保
 也不会打断阅读位置。面板头部同样支持关闭，快捷键 `s` 开关。
 主题、字体、字重、字距、段距、页边距、阅读模式/分栏、朗读音量/音高、缓存上限都集中在这里；
 影响章节高度的选项会触发虚拟列表重新测量。
+
+**整本音频导出**（`src/features/tts/export/`）
+
+阅读页顶栏「转音频」打开右侧抽屉，可按整本 / 当前章 / 自选章节导出 MP3 与逐句时间戳 JSON，最终打包为 ZIP：`book.json` + `audio/NNN-章节名.mp3` + `timestamps/NNN-章节名.json`。支持 Edge-TTS、腾讯云语音与阿里云语音，导出面板支持测试音色、进度展示、暂停继续、取消清理与断点续传。
+
+| 模块 | 职责 |
+|---|---|
+| `audio-export.js` | 功能注册：顶栏按钮与右侧抽屉装配 |
+| `controller.js` | 面板状态、任务生命周期、暂停/继续/取消与测试音色 |
+| `dialog.js` | 抽屉 DOM 视图与进度/测试状态同步 |
+| `config.js` | 服务商清单、凭证检查、音色与语速选项、配置比对 |
+| `job.js` | 逐章逐句合成、并发与重试、章节合并、ZIP 打包 |
+| `mp3.js` / `zip.js` | MP3 时长解析与拼接；store 方式 ZIP 打包 |
+| `archive.js` / `task-store.js` | 文件名清洗与 JSON 生成；IndexedDB 任务与分片读写 |
 
 ## 快捷键
 

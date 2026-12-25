@@ -25,6 +25,7 @@ import { searchFeature } from '../src/features/search.js';
 import { shortcutsFeature } from '../src/features/shortcuts.js';
 import { settingsFeature } from '../src/features/settings.js';
 import { ttsFeature } from '../src/features/tts/index.js';
+import { audioExportFeature } from '../src/features/tts/export/audio-export.js';
 import { notesFeature } from '../src/features/notes.js';
 import { footnotesFeature } from '../src/features/footnotes.js';
 
@@ -92,6 +93,7 @@ const ICONS = {
   settings: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="2.1"/><path d="M8 1.9v1.7M8 12.4v1.7M1.9 8h1.7M12.4 8h1.7M3.7 3.7l1.2 1.2M11.1 11.1l1.2 1.2M12.3 3.7l-1.2 1.2M4.9 11.1l-1.2 1.2"/></svg>',
   notes: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.2h6.2l2.8 2.8v6.8H3.5z"/><path d="M9.6 3.2v2.9h2.9M5.5 8.4h5M5.5 10.9h3.5"/></svg>',
   tts: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.6 6.3h2.2L9.3 3.5v9L5.8 9.7H3.6z"/><path d="M11.3 6.1a2.7 2.7 0 010 3.8"/></svg>',
+  audioExport: '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8v3.2M6.3 5.8v6.4M9.7 4v8M13 6.8v4.4"/></svg>',
 };
 
 let openPanelId = null;
@@ -788,6 +790,18 @@ el.back.addEventListener('click', async () => {
         events.emit('view:scroll', target);
       },
 
+      /**
+       * 整本音频导出：解析一章为临时 ChapterView（不挂载到虚拟列表）。
+       * 调用方用完必须 cv.destroy()，否则 Shadow DOM 与图片引用不会释放。
+       */
+      async loadChapterForExport(index) {
+        const { html, basePath } = await parser.chapter(index);
+        const built = await buildChapter({ html, basePath, resolveResource });
+        const cv = new ChapterView(sheet);
+        cv.render(built.fragment);
+        return cv;
+      },
+
       invalidateHeights() {
         virtualizer.invalidateHeights();
         requestAnimationFrame(() => virtualizer.remeasure());
@@ -931,7 +945,8 @@ el.back.addEventListener('click', async () => {
       .register(footnotesFeature)
       .register(shortcutsFeature)
       .register(settingsFeature)
-      .register(ttsFeature);
+      .register(ttsFeature)
+      .register(audioExportFeature);
 
     await registry.activateAll();
 

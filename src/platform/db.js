@@ -14,8 +14,13 @@ const DB_NAME = 'reader';
  *   ttsBlob  音频缓存本体
  * 把元数据和 blob 分开是关键：算缓存占用、做 LRU 淘汰时只读 ttsMeta，
  * 不会把几百兆音频全量读进内存。
+ *
+ * v3 新增三个 store（整本音频导出）：
+ *   exportTasks     每本书一个导出任务（配置、状态、告警）
+ *   exportChunks    章内逐句分片（audio blob + 元数据），写完一句存一条
+ *   exportChapters  已合并章节（MP3 blob + 逐句时间戳）
  */
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 /** @type {Promise<IDBDatabase>|null} */
 let dbPromise = null;
@@ -52,6 +57,17 @@ function openDb() {
       }
       if (!db.objectStoreNames.contains('ttsBlob')) {
         db.createObjectStore('ttsBlob', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('exportTasks')) {
+        db.createObjectStore('exportTasks', { keyPath: 'bookId' });
+      }
+      if (!db.objectStoreNames.contains('exportChunks')) {
+        const s = db.createObjectStore('exportChunks', { keyPath: 'id' });
+        s.createIndex('bookId', 'bookId');
+      }
+      if (!db.objectStoreNames.contains('exportChapters')) {
+        const s = db.createObjectStore('exportChapters', { keyPath: 'id' });
+        s.createIndex('bookId', 'bookId');
       }
     };
     req.onsuccess = () => resolve(req.result);
