@@ -310,6 +310,21 @@ export class ChapterView {
     this.stage.scrollLeft = 0;
   }
 
+  /**
+   * 暂时挂起 / 恢复块级懒渲染。
+   *
+   * 跳转到章内锚点前必须先挂起：content-visibility: auto 跳过的块只有
+   * contain-intrinsic-size 的估算高度，锚点要么拿到 0×0 的空矩形（在跳过块内部），
+   * 要么拿到占位坐标（本身就是被跳过的块），按它算出的落点会偏到前面很远的地方。
+   * 由调用方负责恢复：落位之后锚点已经进了视口，懒渲染可以照常开回去。
+   * @param {boolean} on
+   */
+  suspendLazy(on) {
+    if (this.paged) return;
+    if (on) this.content.classList.remove('lazy-blocks');
+    else if (this._blocks && this._blocks.length > LAZY_BLOCK_THRESHOLD) this.content.classList.add('lazy-blocks');
+  }
+
   /** 当前分页几何：列数、列宽、栏间距、翻页步长、总页数 */
   _pageMetrics() {
     if (!this.paged) return { cols: 1, gap: 0, w: 1, colW: 1, step: 1, pages: 1 };

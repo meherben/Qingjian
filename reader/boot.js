@@ -591,14 +591,46 @@ el.back.addEventListener('click', async () => {
             else cv.gotoPage(0);
           }
         } else {
+          // 大章节开着块级懒渲染（content-visibility: auto）：被跳过的块只有占位高度，
+          // 锚点的 getBoundingClientRect 要么是 0×0、要么是占位坐标，按它算落点会偏出去很远。
+          // 先挂起懒渲染拿到真实排版高度，落位后再恢复。
+          const lazySuspended = !!(cv && cv.suspendLazy && cv.content.classList.contains('lazy-blocks'));
+          if (lazySuspended) cv.suspendLazy(true);
+
           let top = virtualizer.offsets[target] || 0;
           if (anchor && cv) {
             const scrollerRect = el.scroller.getBoundingClientRect();
             const hostRect = cv.host.getBoundingClientRect();
             const hostTop = hostRect.top - scrollerRect.top + el.scroller.scrollTop;
-            top = hostTop + (anchor.getBoundingClientRect().top - hostRect.top) - 10;
+            const aRect = anchor.getBoundingClientRect();
+            // 空矩形说明锚点仍然没被排版（不该发生，但不能拿 0 当坐标用）
+            top = (aRect.height || aRect.width)
+              ? hostTop + (aRect.top - hostRect.top) - 10
+              : hostTop - 10;
           }
           el.scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
+
+          if (anchor && cv) {
+            // 落位后锚点已进视口（块真正渲染出来），但缓冲区的邻居章还会补量高度把正文推走。
+            // 和 restoreAnchor 一样盯几帧，按锚点的实测位置纠回来。
+            let stable = 0;
+            for (let i = 0; i < 8; i++) {
+              await new Promise((r) => requestAnimationFrame(r));
+              if (i === 1 && lazySuspended) cv.suspendLazy(false);
+              const r = anchor.getBoundingClientRect();
+              if (!r.height && !r.width) break; // 还没渲染出来，不能拿空矩形纠偏
+              const delta = r.top - el.scroller.getBoundingClientRect().top - 10;
+              if (Math.abs(delta) < 2) {
+                if (++stable >= 2) break;
+              } else {
+                stable = 0;
+                el.scroller.scrollBy({ top: delta, behavior: 'auto' });
+              }
+            }
+            if (lazySuspended) cv.suspendLazy(false);
+          } else if (lazySuspended) {
+            cv.suspendLazy(false);
+          }
         }
 
         lastChapter = target;
@@ -753,6 +785,11 @@ el.back.addEventListener('click', async () => {
           else virtualizer.scrollToRatio(target, ratio);
         };
 
+        // 长章开着块级懒渲染时，锚点所在块在视口外就是被跳过的，Range 量不到真实位置；
+        // 先挂起，落位稳了再恢复。
+        const lazySuspended = !!(cv && cv.suspendLazy && cv.content.classList.contains('lazy-blocks'));
+        if (lazySuspended) cv.suspendLazy(true);
+
         /** 按文本锚点落一次位，锚点已失效返回 false */
         const place = () => {
           const pos = resolveAnchor(anchor, cv.blockTexts());
@@ -765,12 +802,14 @@ el.back.addEventListener('click', async () => {
             return true;
           }
           const rect = range.getBoundingClientRect();
+          if (!rect.height && !rect.width) return false; // 被懒渲染跳过，位置不可信
           const base = el.scroller.getBoundingClientRect();
           el.scroller.scrollBy({ top: rect.top - base.top - 40 });
           return true;
         };
 
         if (!place()) {
+          if (lazySuspended) cv.suspendLazy(false);
           fallbackRatio();
           updateChrome();
           events.emit('view:scroll', target);
@@ -784,6 +823,12 @@ el.back.addEventListener('click', async () => {
           const now = virtualizer.offsets[target] || 0;
           if (now === last) break;
           last = now;
+          place();
+        }
+        // 恢复懒渲染后上方块会重新变回占位（渲染过的用记忆尺寸），再按实测位置收一次尾
+        if (lazySuspended) {
+          cv.suspendLazy(false);
+          await new Promise((r) => requestAnimationFrame(r));
           place();
         }
         updateChrome();
