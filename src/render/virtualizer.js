@@ -43,8 +43,7 @@ export class Virtualizer {
     scroller.addEventListener('scroll', this._onScroll, { passive: true });
     this._resizeObserver = new ResizeObserver(() => this._schedule());
     this._resizeObserver.observe(scroller);
-    // 已挂载章节内容高度变化（图片加载、块级 content-visibility 换出真实高度、
-    // 分页容器重排）时补量一次，避免虚拟列表偏移量过时。
+    // 已挂载章节内容高度变化（图片加载、分页容器重排）时补量一次，避免虚拟列表偏移量过时。
     /** @type {WeakMap<Element, number>} */
     this._nodeIndex = new WeakMap();
     this._contentObserver = new ResizeObserver((entries) => {

@@ -29,9 +29,6 @@ function textNodesOf(el) {
   return out;
 }
 
-/** 超过这个块数的章节启用 content-visibility 块级虚拟化 */
-const LAZY_BLOCK_THRESHOLD = 60;
-
 export class ChapterView {
   /**
    * @param {CSSStyleSheet} sheet 所有章节共享的同一份样式表对象
@@ -67,26 +64,16 @@ export class ChapterView {
   /** 挂载章节内容 */
   render(fragment) {
     this.content.replaceChildren(fragment);
-    this.content.classList.remove('lazy-blocks');
     this._blocks = null;
     this.stage.scrollLeft = 0;
     this.content.style.transform = '';
     this._page = 0;
     this._anchorBlock = 0;
-    // 滚动模式首屏就统计块数，长章立刻开启 content-visibility；分页模式关掉懒渲染
-    if (!this.paged) void this.blocks;
   }
 
   /** 叶子块元素，惰性计算并缓存 */
   get blocks() {
-    if (!this._blocks) {
-      this._blocks = collectBlocks(this.content);
-      // 长章开启块级虚拟化：浏览器跳过视口外块的布局与绘制，
-      // 同时用 contain-intrinsic-size 保留估算高度，滚动条不会抖动。
-      if (this._blocks.length > LAZY_BLOCK_THRESHOLD && !this.paged) {
-        this.content.classList.add('lazy-blocks');
-      }
-    }
+    if (!this._blocks) this._blocks = collectBlocks(this.content);
     return this._blocks;
   }
 
@@ -254,9 +241,6 @@ export class ChapterView {
     this.stage.classList.toggle('paged', this.paged);
     this.host.classList.toggle('paged', this.paged);
     this.content.classList.toggle('paged', this.paged);
-    // 多栏分页和 content-visibility 的碎片化配合不稳定，分页模式关掉块级懒渲染
-    if (this.paged) this.content.classList.remove('lazy-blocks');
-    else if (this._blocks && this._blocks.length > LAZY_BLOCK_THRESHOLD) this.content.classList.add('lazy-blocks');
 
     if (!this.paged) {
       this.stage.style.height = '';
@@ -308,21 +292,6 @@ export class ChapterView {
     this.content.style.columnFill = 'auto';
     this.content.style.transform = 'translateX(0px)';
     this.stage.scrollLeft = 0;
-  }
-
-  /**
-   * 暂时挂起 / 恢复块级懒渲染。
-   *
-   * 跳转到章内锚点前必须先挂起：content-visibility: auto 跳过的块只有
-   * contain-intrinsic-size 的估算高度，锚点要么拿到 0×0 的空矩形（在跳过块内部），
-   * 要么拿到占位坐标（本身就是被跳过的块），按它算出的落点会偏到前面很远的地方。
-   * 由调用方负责恢复：落位之后锚点已经进了视口，懒渲染可以照常开回去。
-   * @param {boolean} on
-   */
-  suspendLazy(on) {
-    if (this.paged) return;
-    if (on) this.content.classList.remove('lazy-blocks');
-    else if (this._blocks && this._blocks.length > LAZY_BLOCK_THRESHOLD) this.content.classList.add('lazy-blocks');
   }
 
   /** 当前分页几何：列数、列宽、栏间距、翻页步长、总页数 */

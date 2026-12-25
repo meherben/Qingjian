@@ -56,7 +56,7 @@ src/
   render/           正文渲染
     sanitize.js     内容清洗（安全边界）+ 朗读跳过标记
     chapter-view.js 章节 Shadow DOM（含可朗读片段提取）
-    virtualizer.js  章节级虚拟滚动（长章自动开启块级懒渲染）
+    virtualizer.js  章节级虚拟滚动
     highlights.js   Highlight API 通道（朗读 / 搜索 / 五色标注）
     theme.js        主题与排版变量
   features/         功能插件
@@ -84,9 +84,7 @@ src/
 每章有一个常驻槽位。已挂载的槽位高度由内容决定，未挂载的用上次测得的高度占位，
 所以总高度始终是真实值的近似，滚动条稳定，DOM 节点数只与可见章数量相关。
 
-长章节（叶子块超过 60）额外开启 **块级懒渲染**：给正文块加 `content-visibility: auto` 与
-`contain-intrinsic-size`，浏览器跳过视口外块的布局和绘制；分页模式下会自动关闭，避免多栏碎片化与懒渲染打架。
-虚拟列表还会监听已挂载章节的内容尺寸变化，重新测量高度。
+虚拟列表还会监听已挂载章节的内容尺寸变化（图片加载、分页重排等），重新测量高度。
 
 **Markdown**（`core/markdown.js` + `core/md-book.js`）
 没有第二条渲染路径。worker 打开文件时按魔数分流（`PK\x03\x04` 是 EPUB，否则当 Markdown），

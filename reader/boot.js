@@ -591,16 +591,11 @@ el.back.addEventListener('click', async () => {
             else cv.gotoPage(0);
           }
         } else {
-          // 滚动模式。
-          // ① 大章节开着块级懒渲染（content-visibility: auto）：被跳过的块只有占位高度，
-          //    锚点的 getBoundingClientRect 要么是 0×0、要么是占位坐标，按它算落点会偏出去很远。
-          //    所以跳锚点前先挂起懒渲染拿到真实排版高度，落位后再恢复。
-          // ② 落位后缓冲区里的邻居章才会陆续挂载、量出真实高度（估计值只有 900px，真章动辄几万像素），
-          //    offsets[target] 一变，正文就在 scrollTop 不动的情况下被整段推走——整章跳转没有锚点可依，
-          //    就会停到别的章去（目录点"第二部分"却落在第一部分）。所以落位后要盯几帧重新对准。
+          // 滚动模式：先滚到章节/锚点位置，落位后再盯几帧重新对准。
+          // 落位后缓冲区里的邻居章才会陆续挂载、量出真实高度（估计值只有 900px，真章动辄几万像素），
+          // offsets[target] 一变，正文就在 scrollTop 不动的情况下被整段推走——整章跳转没有锚点可依，
+          // 就会停到别的章去（目录点"第二部分"却落在第一部分）。所以落位后要盯几帧重新对准。
           const useAnchor = !!(anchor && cv);
-          const lazySuspended = !!(useAnchor && cv.suspendLazy && cv.content.classList.contains('lazy-blocks'));
-          if (lazySuspended) cv.suspendLazy(true);
 
           let top = virtualizer.offsets[target] || 0;
           if (useAnchor) {
@@ -608,7 +603,7 @@ el.back.addEventListener('click', async () => {
             const hostRect = cv.host.getBoundingClientRect();
             const hostTop = hostRect.top - scrollerRect.top + el.scroller.scrollTop;
             const aRect = anchor.getBoundingClientRect();
-            // 空矩形说明锚点仍然没被排版（不该发生，但不能拿 0 当坐标用）
+            // 空矩形说明锚点还没被排版（不该发生，但不能拿 0 当坐标用）
             top = (aRect.height || aRect.width)
               ? hostTop + (aRect.top - hostRect.top) - 10
               : hostTop - 10;
@@ -618,12 +613,11 @@ el.back.addEventListener('click', async () => {
           let stable = 0;
           for (let i = 0; i < 12; i++) {
             await new Promise((r) => requestAnimationFrame(r));
-            if (i === 1 && lazySuspended) cv.suspendLazy(false);
             let delta;
             if (useAnchor) {
-              // 锚点条目：锚点已进视口（块真正渲染出来），按它的实测视口位置纠偏
+              // 锚点条目：锚点已进视口，按它的实测视口位置纠偏
               const r = anchor.getBoundingClientRect();
-              if (!r.height && !r.width) break; // 还没渲染出来，不能拿空矩形纠偏
+              if (!r.height && !r.width) break; // 还没排版出来，不能拿空矩形纠偏
               delta = r.top - el.scroller.getBoundingClientRect().top - 10;
             } else {
               // 整章条目：按最新的 offsets[target] 重新对准
@@ -636,7 +630,6 @@ el.back.addEventListener('click', async () => {
               el.scroller.scrollBy({ top: delta, behavior: 'auto' });
             }
           }
-          if (lazySuspended) cv.suspendLazy(false);
         }
 
         lastChapter = target;
@@ -791,11 +784,6 @@ el.back.addEventListener('click', async () => {
           else virtualizer.scrollToRatio(target, ratio);
         };
 
-        // 长章开着块级懒渲染时，锚点所在块在视口外就是被跳过的，Range 量不到真实位置；
-        // 先挂起，落位稳了再恢复。
-        const lazySuspended = !!(cv && cv.suspendLazy && cv.content.classList.contains('lazy-blocks'));
-        if (lazySuspended) cv.suspendLazy(true);
-
         /** 按文本锚点落一次位，锚点已失效返回 false */
         const place = () => {
           const pos = resolveAnchor(anchor, cv.blockTexts());
@@ -808,14 +796,13 @@ el.back.addEventListener('click', async () => {
             return true;
           }
           const rect = range.getBoundingClientRect();
-          if (!rect.height && !rect.width) return false; // 被懒渲染跳过，位置不可信
+          if (!rect.height && !rect.width) return false; // 量不到矩形说明还没排版，不能拿 0 当坐标
           const base = el.scroller.getBoundingClientRect();
           el.scroller.scrollBy({ top: rect.top - base.top - 40 });
           return true;
         };
 
         if (!place()) {
-          if (lazySuspended) cv.suspendLazy(false);
           fallbackRatio();
           updateChrome();
           events.emit('view:scroll', target);
@@ -829,12 +816,6 @@ el.back.addEventListener('click', async () => {
           const now = virtualizer.offsets[target] || 0;
           if (now === last) break;
           last = now;
-          place();
-        }
-        // 恢复懒渲染后上方块会重新变回占位（渲染过的用记忆尺寸），再按实测位置收一次尾
-        if (lazySuspended) {
-          cv.suspendLazy(false);
-          await new Promise((r) => requestAnimationFrame(r));
           place();
         }
         updateChrome();

@@ -159,17 +159,6 @@ export function createChapterSheet() {
       hanging-punctuation: allow-end;
     }
 
-    /* 长章块级虚拟化：浏览器跳过视口外块的布局与绘制，滚动仍然保持连续 */
-    .content.lazy-blocks > * {
-      content-visibility: auto;
-      contain-intrinsic-size: auto calc(var(--r-font-size) * var(--r-line-height) * 2.4);
-    }
-    .content.lazy-blocks > pre,
-    .content.lazy-blocks > table,
-    .content.lazy-blocks > figure {
-      contain-intrinsic-size: auto 260px;
-    }
-
     .content.paged {
       height: 100%;
       column-fill: auto;
