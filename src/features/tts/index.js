@@ -64,6 +64,13 @@ export const ttsFeature = {
     /** @type {any} */
     let currentHandle = null;
 
+    // 离线连续播放：当前章节视图、高亮轮询、播放序号（防止旧章节的回调串台）
+    /** @type {any} */
+    let offlineCv = null;
+    let offlineTick = 0;
+    let offlinePlaySeq = 0;
+    let lastMediaPosAt = 0;
+
     let chapterIndex = 0;
     /** @type {Array<{block:number,start:number,end:number,text:string}>} */
     let queue = [];
@@ -251,6 +258,10 @@ export const ttsFeature = {
         percent: ctx.view.percent(),
         updatedAt: Date.now(),
       };
+      if (offlineMode() && offlineEngine) {
+        const pos = offlineEngine.currentTimeMs();
+        if (Number.isFinite(pos) && pos >= 0) rec.offsetMs = Math.round(pos);
+      }
       savedPos = rec;
       return saveTtsPos(rec).catch(() => { /* 断点写失败不值得打断朗读 */ });
     };
@@ -346,11 +357,30 @@ export const ttsFeature = {
     };
 
     const disposeOfflineEngine = () => {
+      stopOfflineTick();
+      offlineCv = null;
       if (offlineEngine) {
         try { offlineEngine.dispose(); } catch { /* noop */ }
         offlineEngine = null;
       }
     };
+
+    /** 切到离线音频后后台整本预载，真正点朗读时不用再等 */
+    const preloadOffline = () => {
+      if (!offlineMode()) return;
+      try {
+        ensureOfflineEngine().ensureReady(ctx.view.currentIndex()).catch(() => { /* 缺包或读取失败时等真正播放再提示 */ });
+      } catch { /* noop */ }
+    };
+
+    /** 离线倍速换算：导出音频已烘焙导出时的语速，设置里的语速相对原声 */
+    const offlineRateFactor = (exportedRate) => {
+      const rate = Number(ctx.settings.get().ttsRate) || 0;
+      const base = Number(exportedRate) || 0;
+      return Math.max(0.25, Math.min(4, (1 + rate) / (1 + base)));
+    };
+
+    const offlineEnhanceOn = () => ctx.settings.get().ttsOfflineEnhance === true;
 
     /**
      * 按当前设置创建提供方；初始化失败就直接报错，不做静默降级——
@@ -382,9 +412,15 @@ export const ttsFeature = {
      */
     const loadChapterQueue = async (cv, idx) => {
       if (offlineMode()) {
-        const rec = await getOfflineChapter(ctx.book.id, idx).catch(() => null);
-        if (!rec || !rec.timestamps) return null;
-        return buildOfflineQueue(cv, rec.timestamps, { skipNotes: skipNotes() });
+        let ts = null;
+        if (offlineEngine && offlineEngine.hasChapter(idx)) {
+          ts = offlineEngine.timestampsFor(idx);
+        } else {
+          const rec = await getOfflineChapter(ctx.book.id, idx).catch(() => null);
+          ts = rec && rec.timestamps;
+        }
+        if (!ts) return null;
+        return buildOfflineQueue(cv, ts, { skipNotes: skipNotes() });
       }
       return buildQueue(cv, { skipNotes: skipNotes() });
     };
@@ -436,10 +472,13 @@ export const ttsFeature = {
       running = false;
       paused = false;
       pendingSeek = null;
+      stopOfflineTick();
       if (currentHandle) { try { currentHandle.cancel(); } catch { /* noop */ } currentHandle = null; }
       if (provider) { try { provider.stop(); } catch { /* noop */ } }
+      if (offlineEngine) { try { offlineEngine.stop(); } catch { /* noop */ } }
       clearHighlights();
       flushSave();
+      offlineCv = null;
       if (opt.saveProgress !== false) saveReadingPos();
       if (stopAtChapterEnd) {
         stopAtChapterEnd = false;
@@ -459,6 +498,7 @@ export const ttsFeature = {
       if (!running || queue.length === 0) return;
       const target = Math.min(queue.length - 1, Math.max(0, cursor + delta));
       if (target === cursor) return;
+      if (offlineMode()) { offlineSeekTo(target); return; }
       pendingSeek = target;
       paused = false;
       if (currentHandle) {
@@ -480,6 +520,7 @@ export const ttsFeature = {
         return;
       }
       if (target === cursor) return;
+      if (offlineMode()) { offlineSeekTo(target); return; }
       pendingSeek = target;
       paused = false;
       if (currentHandle) {
@@ -488,50 +529,188 @@ export const ttsFeature = {
       syncBar();
     };
 
-    /**
-     * 离线播放一句：从已解码的章节 AudioBuffer 上按 startMs/endMs 切片播放。
-     * 本地读取/解码失败直接停在这一句，不静默跳过。
-     * @param {any} item
-     * @param {any} cv
-     * @param {number} id
-     * @returns {Promise<true|false|'fatal'>}
-     */
-    const speakItemOffline = async (item, cv, id) => {
-      if (id !== runId) return false;
+    // ── 离线连续播放会话 ────────────────────────────────
+    const offlineStatusText = () => '离线音频 · 第 ' + (chapterIndex + 1) + ' 章 · '
+      + Math.min(cursor + 1, Math.max(1, queue.length)) + '/' + queue.length + ' 句';
+
+    const stopOfflineTick = () => {
+      if (offlineTick) { clearInterval(offlineTick); offlineTick = 0; }
+    };
+
+    const findOfflineSentence = (ms) => {
+      let lo = 0;
+      let hi = queue.length - 1;
+      let ans = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const t = Number(queue[mid].startMs) || 0;
+        if (t <= ms) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      return ans;
+    };
+
+    const updateOfflineMediaPosition = (ms, force) => {
+      if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+      if (!navigator.mediaSession.setPositionState) return;
+      const now = Date.now();
+      if (!force && now - lastMediaPosAt < 900) return;
+      lastMediaPosAt = now;
+      try {
+        const dur = offlineEngine ? offlineEngine.durationMs() : 0;
+        if (!(dur > 0)) return;
+        const pos = Math.max(0, Math.min(dur / 1000, (Number(ms) || 0) / 1000));
+        const rate = offlineEngine ? offlineEngine.getRateFactor() : 1;
+        navigator.mediaSession.setPositionState({ duration: dur / 1000, playbackRate: rate > 0 ? rate : 1, position: pos });
+      } catch { /* 不支持位置状态时忽略 */ }
+    };
+
+    const offlineTickStep = () => {
+      if (!running || paused || !offlineMode() || !offlineEngine) return;
+      const ms = offlineEngine.currentTimeMs();
+      if (!Number.isFinite(ms)) return;
+      const idx = findOfflineSentence(ms);
+      if (idx >= 0 && idx < queue.length && idx !== cursor) {
+        cursor = idx;
+        if (offlineCv) highlightSentence(offlineCv, queue[cursor]);
+        setStatus(offlineStatusText());
+        queueSave();
+      }
+      updateOfflineMediaPosition(ms, false);
+    };
+
+    const startOfflineTick = () => {
+      stopOfflineTick();
+      offlineTick = setInterval(offlineTickStep, 80);
+    };
+
+    const offlineSeekTo = (target) => {
+      if (!offlineEngine || target < 0 || target >= queue.length) return;
+      const item = queue[target];
+      cursor = target;
+      if (offlineCv) highlightSentence(offlineCv, item);
+      const ms = offlineEngine.seekMsFor(chapterIndex, item.startMs);
+      offlineEngine.seekToMs(ms);
+      updateOfflineMediaPosition(ms, true);
+      setStatus(paused ? '已暂停' : offlineStatusText());
+      queueSave();
+      syncBar();
+    };
+
+    const playFromOffline = async (from, id, startOverrideMs) => {
+      cursor = Math.max(0, Math.min(queue.length - 1, from));
+      ctx.events.emit('tts:chapter', chapterIndex);
+      updateMediaMetadata();
+      const cv = await ctx.view.ensureChapter(chapterIndex);
+      if (id !== runId) return;
+      if (!cv) { stop('章节不可用'); return; }
+      offlineCv = cv;
+      const item = queue[cursor];
+      if (!item) { handleOfflineChapterEnd(id); return; }
+      highlightSentence(cv, item);
+      setStatus('离线音频 · 正在准备…');
+      queueSave();
       try {
         const engine = ensureOfflineEngine();
-        const entry = await engine.loadChapter(chapterIndex);
-        if (id !== runId || pendingSeek !== null) return false;
-        if (!entry) {
+        await engine.ensureReady(chapterIndex, (done, total) => {
+          if (id !== runId || paused) return;
+          if (total > 0 && done < total) setStatus('离线音频 · 载入 ' + done + '/' + total);
+        });
+        if (id !== runId) return;
+        if (!engine.hasChapter(chapterIndex)) {
           setStatus('本章没有离线音频');
           ctx.ui.toast('本章没有离线音频，请先在「设置 → 朗读 → 离线音频」导入导出的音频包');
-          return 'fatal';
+          stop('离线音频不可用');
+          return;
         }
+        const entry = engine.getEntry(chapterIndex);
         const opts = voiceOpts();
-        // 导出音频里已经烘焙了导出时的语速；设置里的语速是相对原声的倍率，换算成相对导出音频的倍速
-        const exportedRate = Number(entry.exportedRate) || 0;
-        const factor = Math.max(0.25, Math.min(4, (1 + (Number(opts.rate) || 0)) / (1 + exportedRate)));
-        const handle = engine.speak(entry, item, { factor, volume: opts.volume });
-        if (id !== runId || pendingSeek !== null) {
-          handle.cancel();
-          return false;
+        const factor = offlineRateFactor(entry && entry.exportedRate);
+        engine.setRate(factor);
+        engine.setVolume(opts.volume);
+        engine.setEnhance(offlineEnhanceOn());
+        const seq = ++offlinePlaySeq;
+        let startMs;
+        if (Number.isFinite(startOverrideMs)) {
+          // 断点续读：只有落在当前句附近才沿用精确位置，否则退回句首
+          const lo = Math.max(0, item.startMs - 500);
+          const hi = Math.min(entry.durationMs || item.endMs + 1000, item.endMs + 1000);
+          startMs = (startOverrideMs >= lo && startOverrideMs <= hi)
+            ? startOverrideMs
+            : engine.seekMsFor(chapterIndex, item.startMs);
+        } else {
+          startMs = engine.seekMsFor(chapterIndex, item.startMs);
         }
-        currentHandle = handle;
-        if (!paused) handle.resume();
-        await handle.done;
-        if (id !== runId) return false;
-        if (currentHandle === handle) currentHandle = null;
-        return true;
+        if (id !== runId) return;
+        await engine.play({
+          chapterIndex,
+          startMs,
+          rateFactor: factor,
+          onEnded: () => {
+            if (id === runId && seq === offlinePlaySeq) handleOfflineChapterEnd(id);
+          },
+          onError: (err) => {
+            if (id !== runId || seq !== offlinePlaySeq) return;
+            stopOfflineTick();
+            stop('离线音频不可用');
+            ctx.ui.toast('离线音频播放失败：' + String((err && err.message) || err || '未知错误').slice(0, 120));
+          },
+        });
+        if (id !== runId || seq !== offlinePlaySeq) return;
+        if (paused) engine.pause();
+        else setStatus(offlineStatusText());
+        startOfflineTick();
+        offlineTickStep();
+        queueSave();
       } catch (err) {
-        if (id !== runId) return false;
-        currentHandle = null;
+        if (id !== runId) return;
         console.warn('[reader] 离线音频播放失败', err);
-        setStatus('离线音频播放失败');
+        stop('离线音频不可用');
         ctx.ui.toast('离线音频播放失败：' + String((err && err.message) || err || '未知错误').slice(0, 120));
-        return 'fatal';
       }
     };
 
+    const handleOfflineChapterEnd = async (id) => {
+      if (id !== runId) return;
+      stopOfflineTick();
+      if (stopAtChapterEnd) {
+        stopAtChapterEnd = false;
+        if (sleepSel) sleepSel.value = '0';
+        updateSleepChip();
+        cursor = queue.length;
+        stop('已读完本章');
+        ctx.ui.toast('已读完本章，朗读自动停止');
+        return;
+      }
+      if (chapterIndex < ctx.view.count - 1) {
+        chapterIndex++;
+        cursor = 0;
+        selfScrollAt = Date.now();
+        ctx.view.scrollToIndex(chapterIndex);
+        const cv = await ctx.view.ensureChapter(chapterIndex);
+        if (id !== runId) return;
+        if (!cv) { stop('章节不可用'); return; }
+        queue = await loadChapterQueue(cv, chapterIndex);
+        if (id !== runId) return;
+        if (!queue) {
+          queue = [];
+          stop('下一章没有离线音频');
+          ctx.ui.toast('第 ' + (chapterIndex + 1) + ' 章没有离线音频，朗读已停止');
+          return;
+        }
+        if (!queue.length) {
+          stop('这一章没有可读的正文');
+          return;
+        }
+        await playFromOffline(0, id);
+        return;
+      }
+      queue = [];
+      stop('全书读完');
+      clearTtsPos(ctx.book.id).catch(() => { /* noop */ });
+      savedPos = null;
+      syncBar();
+      ctx.ui.toast('全书读完了');
+    };
     /**
      * 念一句。失败重试一次（多半是连接抖动），仍失败就停止朗读，
      * 停在这一句等待用户重试，不跳过任何句子。
@@ -541,7 +720,6 @@ export const ttsFeature = {
      * @returns {Promise<true|false|'fatal'|'failed'>} fatal 表示语音服务整体不可用，failed 表示本句失败需停止
      */
     const speakItem = async (item, cv, id) => {
-      if (offlineMode()) return speakItemOffline(item, cv, id);
       let lastMsg = '';
       for (let attempt = 0; attempt < 2; attempt++) {
         if (id !== runId) return false;
@@ -608,6 +786,7 @@ export const ttsFeature = {
      * @param {number} id
      */
     const playFrom = async (from, id) => {
+      if (offlineMode()) return playFromOffline(from, id);
       cursor = from;
       // 目录据此展开当前章的分支；只在实际开始念某一章时发
       ctx.events.emit('tts:chapter', chapterIndex);
@@ -708,6 +887,9 @@ export const ttsFeature = {
     const start = async (opt = {}) => {
       if (running) { togglePause(); return; }
       showBar();
+      if (offlineMode()) {
+        try { ensureOfflineEngine().primeAudio(); } catch { /* noop */ }
+      }
 
       const hit = opt.hit || selectionHit();
       // 缓存只消费一次：用过之后连按播放应该回到"从视口开始"
@@ -747,6 +929,9 @@ export const ttsFeature = {
       if (!savedPos || running) return;
       const target = Math.min(ctx.view.count - 1, Math.max(0, savedPos.chapterIndex));
       showBar();
+      if (offlineMode()) {
+        try { ensureOfflineEngine().primeAudio(); } catch { /* noop */ }
+      }
       const id = ++runId;
       chapterIndex = target;
       queue = [];
@@ -769,8 +954,13 @@ export const ttsFeature = {
         if (!queue) throw new Error('本章没有离线音频，请先在「设置 → 朗读 → 离线音频」导入导出包');
         if (queue.length === 0) throw new Error('这一章没有可读的正文');
 
-        const idx = findResumeIndex(queue, savedPos);
-        await playFrom(Math.max(0, idx), id);
+        const idx = Math.max(0, findResumeIndex(queue, savedPos));
+        if (offlineMode()) {
+          const off = Number(savedPos.offsetMs);
+          await playFromOffline(idx, id, Number.isFinite(off) ? off : undefined);
+        } else {
+          await playFrom(idx, id);
+        }
       } catch (err) {
         if (id !== runId) return;
         stop('无法续读：' + (err && err.message));
@@ -780,11 +970,20 @@ export const ttsFeature = {
     const togglePause = () => {
       if (!running) return;
       paused = !paused;
-      if (currentHandle) {
-        if (paused) currentHandle.pause();
-        else currentHandle.resume();
+      if (offlineMode()) {
+        if (offlineEngine) {
+          if (paused) offlineEngine.pause();
+          else offlineEngine.resume();
+        }
+        setStatus(paused ? '已暂停' : offlineStatusText());
+        if (!paused) offlineTickStep();
+      } else {
+        if (currentHandle) {
+          if (paused) currentHandle.pause();
+          else currentHandle.resume();
+        }
+        setStatus(paused ? '已暂停' : '朗读中');
       }
-      setStatus(paused ? '已暂停' : '朗读中');
       if (paused) {
         flushSave();
         saveReadingPos();
@@ -958,9 +1157,25 @@ export const ttsFeature = {
           ctx.settings.set({ ttsVoice: def.defaultVoice });
         }
         refreshVoiceOptions();
+        if (offlineMode()) preloadOffline();
       } else if ('ttsVoice' in patch) {
         refreshVoiceOptions();
       }
+      if (offlineEngine) {
+        if ('ttsRate' in patch) {
+          const e = offlineEngine.getEntry(chapterIndex);
+          offlineEngine.setRate(offlineRateFactor(e && e.exportedRate));
+        }
+        if ('ttsVolume' in patch) offlineEngine.setVolume(Number(ctx.settings.get().ttsVolume) || 1);
+        if ('ttsOfflineEnhance' in patch) offlineEngine.setEnhance(offlineEnhanceOn());
+      }
+    }));
+
+    // 设置面板导入/移除离线音频后，重建引擎并重新整本预载
+    d.add(ctx.events.on('tts:offline-changed', () => {
+      if (running && offlineMode()) stop('离线音频已更新');
+      disposeOfflineEngine();
+      if (offlineMode()) preloadOffline();
     }));
 
     if (sleepSel) {
@@ -1059,6 +1274,7 @@ export const ttsFeature = {
     const flushAll = () => { flushSave(); saveReadingPos(); };
     d.listen(document, 'visibilitychange', () => {
       if (document.visibilityState === 'hidden' && running) flushAll();
+      else if (document.visibilityState === 'visible' && running && offlineMode()) offlineTickStep();
     });
     d.listen(window, 'pagehide', () => { if (running) flushAll(); });
 
@@ -1068,6 +1284,8 @@ export const ttsFeature = {
     d.add(ctx.flush.register(() => (running && !paused
       ? Promise.all([flushSave(), saveReadingPos()])
       : undefined)));
+
+    if (offlineMode()) preloadOffline();
 
     // 恢复上次的断点，只为让"续读"按钮出现，不自动开始播放
     const rec = await loadTtsPos(ctx.book.id).catch(() => null);

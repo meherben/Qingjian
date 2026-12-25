@@ -265,13 +265,35 @@ export const settingsFeature = {
         zipInput.type = 'file';
         zipInput.accept = '.zip,application/zip';
         zipInput.style.display = 'none';
+        const enhRow = document.createElement('div');
+        enhRow.className = 'seg-row';
+        const enhBtn = document.createElement('button');
+        enhBtn.type = 'button';
+        enhBtn.className = 'seg';
+        const paintEnh = () => {
+          const on = ctx.settings.get().ttsOfflineEnhance === true;
+          enhBtn.textContent = '人声增强：' + (on ? '开' : '关');
+          enhBtn.classList.toggle('active', on);
+          enhBtn.title = '开启后对离线音频加 75Hz 高通、轻压缩与限幅；关闭时只做响度归一与倍速';
+        };
+        enhBtn.addEventListener('click', () => {
+          ctx.settings.set({ ttsOfflineEnhance: ctx.settings.get().ttsOfflineEnhance !== true });
+          paintEnh();
+        });
+        paintEnh();
+        enhRow.appendChild(enhBtn);
+
+        const offlineNote = document.createElement('div');
+        offlineNote.className = 'setting-note';
+        offlineNote.textContent = '整章连续播放、倍速不变调；默认按章节响度归一，人声增强按需开启。';
+
         const chapInput = document.createElement('input');
         chapInput.type = 'file';
         chapInput.accept = '.json,.wav,.mp3,application/json,audio/wav,audio/mpeg';
         chapInput.multiple = true;
         chapInput.style.display = 'none';
 
-        offlineWrap.append(info, btnRow, zipInput, chapInput);
+        offlineWrap.append(info, btnRow, enhRow, offlineNote, zipInput, chapInput);
         ttsGroup.appendChild(offlineWrap);
 
         const target = () => ({
@@ -283,6 +305,9 @@ export const settingsFeature = {
           zipBtn.disabled = busy;
           chapBtn.disabled = busy;
           removeBtn.disabled = busy;
+        };
+        const notifyOfflineChanged = () => {
+          try { if (ctx.events && typeof ctx.events.emit === 'function') ctx.events.emit('tts:offline-changed'); } catch { /* noop */ }
         };
         const refreshOffline = async () => {
           try {
@@ -335,6 +360,7 @@ export const settingsFeature = {
               : '';
             ctx.ui.toast('已导入离线音频：' + res.imported + ' 章' + skipped);
             await refreshOffline();
+            notifyOfflineChanged();
           } catch (err) {
             const msg = String((err && err.message) || err || '未知错误');
             info.textContent = '导入失败：' + msg;
@@ -372,6 +398,7 @@ export const settingsFeature = {
               : '';
             ctx.ui.toast('已导入离线音频：' + res.imported + ' 章' + skipped);
             await refreshOffline();
+            notifyOfflineChanged();
           } catch (err) {
             const msg = String((err && err.message) || err || '未知错误');
             info.textContent = '导入失败：' + msg;
@@ -388,6 +415,7 @@ export const settingsFeature = {
           try {
             await deleteOfflineBook(ctx.book.id);
             ctx.ui.toast('已移除本书离线音频');
+            notifyOfflineChanged();
           } catch (err) {
             ctx.ui.toast('移除失败：' + String((err && err.message) || err));
           } finally {
@@ -538,7 +566,7 @@ export const settingsFeature = {
       }));
       const paramNote = document.createElement('div');
       paramNote.className = 'setting-note';
-      paramNote.textContent = '火山 3.0、Edge、阿里云、腾讯云会按各自支持的精度映射音量和音高；离线音频只调节音量与倍速（音高不变）。';
+      paramNote.textContent = '火山 3.0、Edge、阿里云、腾讯云会按各自支持的精度映射音量和音高；离线音频整章连续播放，调节音量与倍速（变速不变调），音高参数对离线音频无效。';
       volGroup.appendChild(paramNote);
       ttsGroup.appendChild(volGroup);
 

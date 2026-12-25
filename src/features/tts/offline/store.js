@@ -26,6 +26,24 @@ export const getOfflineChapter = (bookId, chapterIndex) =>
 /** @param {any} rec */
 export const putOfflineChapter = (rec) => put('offlineChapters', rec);
 
+/** 一本书的全部章节记录（整本预载用） */
+export const listOfflineChapters = (bookId) => allByIndex('offlineChapters', 'bookId', bookId);
+
+/**
+ * 持久化某章的响度分析与跳句起播点，避免每次打开都重新解码分析。
+ * @param {string} bookId
+ * @param {number} chapterIndex
+ * @param {{analysis?:any, seekStarts?:number[]}} patch
+ */
+export async function updateOfflineChapterExtras(bookId, chapterIndex, patch) {
+  const rec = await getOfflineChapter(bookId, chapterIndex);
+  if (!rec) return null;
+  if (patch && patch.analysis) rec.analysis = patch.analysis;
+  if (patch && Array.isArray(patch.seekStarts)) rec.seekStarts = patch.seekStarts;
+  await putOfflineChapter(rec);
+  return rec;
+}
+
 /**
  * 删除一本书的全部离线音频（概要 + 所有章节）。
  * @param {string} bookId

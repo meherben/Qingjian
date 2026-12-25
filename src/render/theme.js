@@ -101,6 +101,8 @@ export const DEFAULT_SETTINGS = {
   /** 相对音量（1 = 正常）与音高（半音，0 = 正常） */
   ttsVolume: 1,
   ttsPitch: 0,
+  /** 离线音频：响度归一后可选的人声增强（高通 + 轻压缩 + 限幅） */
+  ttsOfflineEnhance: false,
   /** 火山引擎（豆包语音） */
   ttsVolcApiKey: '',
   /** 腾讯云语音合成（TC3-HMAC-SHA256） */
