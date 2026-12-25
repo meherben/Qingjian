@@ -9,6 +9,8 @@ import { Disposable } from './registry.js';
 import { THEMES } from '../render/theme.js';
 import { PROVIDERS } from './tts/providers/index.js';
 import { ALIYUN_ENDPOINTS } from './tts/providers/aliyun.js';
+import { getOfflineBook, deleteOfflineBook, formatBytes } from './tts/offline/store.js';
+import { importZipFile, importChapterFiles } from './tts/offline/import.js';
 
 /** 这些项一变，已测的章节高度就全部作废 */
 const HEIGHT_AFFECTING = new Set(['fontSize', 'lineHeight', 'fontFamily', 'customFont', 'fontWeight', 'letterSpacing', 'paragraphGap', 'indent', 'maxWidth', 'pageMargin', 'columns']);
@@ -230,8 +232,172 @@ export const settingsFeature = {
         volcengine: '只使用豆包语音合成大模型 3.0。填写新版控制台 API Key，并选择 3.0 音色；需在控制台开通「豆包语音合成模型 3.0」且账号有权使用所选音色。',
         tencent: '在腾讯云控制台开通语音合成，填写 SecretId / SecretKey；密钥只保存在本机浏览器。',
         aliyun: '填写 AppKey，并填 Token 或 AccessKey（AccessKey 会自动换取 Token 并缓存）。',
+        offline: '使用「转音频」导出的整本 ZIP，或朗读条「导出」的单章 WAV + JSON；导入后完全离线播放，不联网。',
       }[pid];
       ttsGroup.appendChild(provNote);
+
+      // ── 离线音频库（仅离线音频模式显示）──
+      if (pid === 'offline') {
+        const offlineWrap = document.createElement('div');
+        offlineWrap.className = 'setting-fields';
+
+        const info = document.createElement('div');
+        info.className = 'setting-note';
+        info.textContent = '读取离线音频库…';
+
+        const btnRow = document.createElement('div');
+        btnRow.className = 'seg-row';
+        const zipBtn = document.createElement('button');
+        zipBtn.type = 'button';
+        zipBtn.className = 'seg';
+        zipBtn.textContent = '导入整本 ZIP';
+        const chapBtn = document.createElement('button');
+        chapBtn.type = 'button';
+        chapBtn.className = 'seg';
+        chapBtn.textContent = '导入单章 WAV+JSON';
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'seg';
+        removeBtn.textContent = '移除本书音频';
+        btnRow.append(zipBtn, chapBtn, removeBtn);
+
+        const zipInput = document.createElement('input');
+        zipInput.type = 'file';
+        zipInput.accept = '.zip,application/zip';
+        zipInput.style.display = 'none';
+        const chapInput = document.createElement('input');
+        chapInput.type = 'file';
+        chapInput.accept = '.json,.wav,.mp3,application/json,audio/wav,audio/mpeg';
+        chapInput.multiple = true;
+        chapInput.style.display = 'none';
+
+        offlineWrap.append(info, btnRow, zipInput, chapInput);
+        ttsGroup.appendChild(offlineWrap);
+
+        const target = () => ({
+          bookId: ctx.book.id,
+          title: (ctx.book.meta && ctx.book.meta.title) || '',
+          creator: (ctx.book.meta && ctx.book.meta.creator) || '',
+        });
+        const setBusy = (busy) => {
+          zipBtn.disabled = busy;
+          chapBtn.disabled = busy;
+          removeBtn.disabled = busy;
+        };
+        const refreshOffline = async () => {
+          try {
+            const rec = await getOfflineBook(ctx.book.id);
+            if (!rec || !Array.isArray(rec.chapters) || !rec.chapters.length) {
+              info.textContent = '本书还没有导入离线音频。可导入「转音频」导出的整本 ZIP，或朗读条导出的单章 WAV + JSON。';
+              removeBtn.disabled = true;
+              return;
+            }
+            const prov = rec.provider || {};
+            const voiceLabel = [prov.label || prov.id || '', prov.voice && prov.voice !== 'offline' ? prov.voice : '']
+              .filter(Boolean).join(' · ');
+            const rate = Number(rec.tts && rec.tts.rate) || 0;
+            info.textContent = '已导入 ' + rec.chapters.length + ' 章 · ' + formatBytes(rec.totalBytes)
+              + ' · ' + (voiceLabel || '导出音频')
+              + ' · 语速 ' + (rate >= 0 ? '+' : '') + rate.toFixed(1) + '×';
+            removeBtn.disabled = false;
+          } catch (err) {
+            info.textContent = '离线音频库读取失败：' + String((err && err.message) || err);
+          }
+        };
+
+        zipBtn.addEventListener('click', () => { zipInput.value = ''; zipInput.click(); });
+        chapBtn.addEventListener('click', () => { chapInput.value = ''; chapInput.click(); });
+
+        zipInput.addEventListener('change', async () => {
+          const file = zipInput.files && zipInput.files[0];
+          if (!file) return;
+          setBusy(true);
+          info.textContent = '正在导入 ' + file.name + '…';
+          const t = target();
+          try {
+            let res;
+            try {
+              res = await importZipFile(file, t, { allowMismatch: false });
+            } catch (err) {
+              if (err && err.code === 'BOOK_MISMATCH') {
+                const ok = window.confirm(
+                  '这个音频包属于《' + (err.bookTitle || '未知书籍') + '》，与当前打开的《' + t.title
+                  + '》不一致。仍要关联到当前书吗？',
+                );
+                if (!ok) throw new Error('已取消导入');
+                res = await importZipFile(file, t, { allowMismatch: true });
+              } else {
+                throw err;
+              }
+            }
+            const skipped = res.skipped && res.skipped.length
+              ? '，跳过 ' + res.skipped.length + ' 章（' + res.skipped[0].reason + '）'
+              : '';
+            ctx.ui.toast('已导入离线音频：' + res.imported + ' 章' + skipped);
+            await refreshOffline();
+          } catch (err) {
+            const msg = String((err && err.message) || err || '未知错误');
+            info.textContent = '导入失败：' + msg;
+            ctx.ui.toast('导入失败：' + msg.slice(0, 120));
+          } finally {
+            setBusy(false);
+            zipInput.value = '';
+          }
+        });
+
+        chapInput.addEventListener('change', async () => {
+          const files = chapInput.files ? Array.from(chapInput.files) : [];
+          if (!files.length) return;
+          setBusy(true);
+          info.textContent = '正在导入单章音频…';
+          const t = target();
+          try {
+            let res;
+            try {
+              res = await importChapterFiles(files, t, { allowMismatch: false });
+            } catch (err) {
+              if (err && err.code === 'BOOK_MISMATCH') {
+                const ok = window.confirm(
+                  '这些文件属于《' + (err.bookTitle || '未知书籍') + '》，与当前打开的《' + t.title
+                  + '》不一致。仍要关联到当前书吗？',
+                );
+                if (!ok) throw new Error('已取消导入');
+                res = await importChapterFiles(files, t, { allowMismatch: true });
+              } else {
+                throw err;
+              }
+            }
+            const skipped = res.skipped && res.skipped.length
+              ? '，跳过 ' + res.skipped.length + ' 个（' + res.skipped[0].reason + '）'
+              : '';
+            ctx.ui.toast('已导入离线音频：' + res.imported + ' 章' + skipped);
+            await refreshOffline();
+          } catch (err) {
+            const msg = String((err && err.message) || err || '未知错误');
+            info.textContent = '导入失败：' + msg;
+            ctx.ui.toast('导入失败：' + msg.slice(0, 120));
+          } finally {
+            setBusy(false);
+            chapInput.value = '';
+          }
+        });
+
+        removeBtn.addEventListener('click', async () => {
+          if (!window.confirm('确定移除当前书已导入的全部离线音频吗？')) return;
+          setBusy(true);
+          try {
+            await deleteOfflineBook(ctx.book.id);
+            ctx.ui.toast('已移除本书离线音频');
+          } catch (err) {
+            ctx.ui.toast('移除失败：' + String((err && err.message) || err));
+          } finally {
+            setBusy(false);
+            await refreshOffline();
+          }
+        });
+
+        refreshOffline();
+      }
 
       const inputRow = (labelText, key, opt = {}) => {
         const wrap = document.createElement('label');
@@ -333,7 +499,7 @@ export const settingsFeature = {
         }
       });
       testRow.append(testBtn, testStatus);
-      ttsGroup.appendChild(testRow);
+      if (pid !== 'offline') ttsGroup.appendChild(testRow);
 
       const skipRow = document.createElement('div');
       skipRow.className = 'seg-row';
@@ -372,7 +538,7 @@ export const settingsFeature = {
       }));
       const paramNote = document.createElement('div');
       paramNote.className = 'setting-note';
-      paramNote.textContent = '火山 3.0、Edge、阿里云、腾讯云会按各自支持的精度映射音量和音高。';
+      paramNote.textContent = '火山 3.0、Edge、阿里云、腾讯云会按各自支持的精度映射音量和音高；离线音频只调节音量与倍速（音高不变）。';
       volGroup.appendChild(paramNote);
       ttsGroup.appendChild(volGroup);
 

@@ -19,8 +19,12 @@ const DB_NAME = 'reader';
  *   exportTasks     每本书一个导出任务（配置、状态、告警）
  *   exportChunks    章内逐句分片（audio blob + 元数据），写完一句存一条
  *   exportChapters  已合并章节（MP3 blob + 逐句时间戳）
+ *
+ * v4 新增两个 store（离线音频播放）：
+ *   offlineBooks     导入到本地的导出音频包（书籍概要 + 章节索引，不含音频本体）
+ *   offlineChapters  每章一条：章节音频 blob + 逐句时间戳（key = bookId:chapterIndex）
  */
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 /** @type {Promise<IDBDatabase>|null} */
 let dbPromise = null;
@@ -67,6 +71,13 @@ function openDb() {
       }
       if (!db.objectStoreNames.contains('exportChapters')) {
         const s = db.createObjectStore('exportChapters', { keyPath: 'id' });
+        s.createIndex('bookId', 'bookId');
+      }
+      if (!db.objectStoreNames.contains('offlineBooks')) {
+        db.createObjectStore('offlineBooks', { keyPath: 'bookId' });
+      }
+      if (!db.objectStoreNames.contains('offlineChapters')) {
+        const s = db.createObjectStore('offlineChapters', { keyPath: 'id' });
         s.createIndex('bookId', 'bookId');
       }
     };
@@ -188,6 +199,12 @@ export async function deleteBook(id) {
   await Promise.all([del('books', id), del('files', id), del('progress', id), del('tts', id)]);
   const notes = await allByIndex('annotations', 'bookId', id);
   await Promise.all(notes.map((n) => del('annotations', n.id)));
+  // 连同这本书的离线音频一起删掉，避免孤儿数据占空间
+  const audio = await allByIndex('offlineChapters', 'bookId', id).catch(() => []);
+  await Promise.all([
+    ...audio.map((c) => del('offlineChapters', c.id).catch(() => {})),
+    del('offlineBooks', id).catch(() => {}),
+  ]);
 }
 
 /**

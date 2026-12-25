@@ -43,6 +43,16 @@ export const PROVIDERS = {
     voices: ALIYUN_VOICES,
     create: (opt) => new AliyunProvider(opt),
   },
+  // 离线音频不走在线合成：播放链路在 features/tts/offline/ 与 tts/index.js 里单独分支，
+  // 这里登记只是为了设置面板能选中它、控制条能显示音色/状态文案。
+  offline: {
+    id: 'offline',
+    label: '离线音频',
+    fullLabel: '离线音频（导出的音频包）',
+    defaultVoice: 'offline',
+    voices: [{ id: 'offline', label: '导出音频原声' }],
+    create: () => { throw new Error('离线音频不使用在线合成提供方'); },
+  },
 };
 
 /** @param {string} id */
