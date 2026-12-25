@@ -281,11 +281,26 @@ export const settingsFeature = {
           paintEnh();
         });
         paintEnh();
+        const estBtn = document.createElement('button');
+        estBtn.type = 'button';
+        estBtn.className = 'seg';
+        const paintEst = () => {
+          const on = ctx.settings.get().ttsOfflineEstimateWords !== false;
+          estBtn.textContent = '估算词高亮：' + (on ? '开' : '关');
+          estBtn.classList.toggle('active', on);
+          estBtn.title = '没有词级时间戳的音频包（旧版或非 Edge 导出）按分词与字符数估算逐词高亮时间；Edge 导出的包始终使用精确词时间戳';
+        };
+        estBtn.addEventListener('click', () => {
+          ctx.settings.set({ ttsOfflineEstimateWords: ctx.settings.get().ttsOfflineEstimateWords === false });
+          paintEst();
+        });
+        paintEst();
         enhRow.appendChild(enhBtn);
+        enhRow.appendChild(estBtn);
 
         const offlineNote = document.createElement('div');
         offlineNote.className = 'setting-note';
-        offlineNote.textContent = '整章连续播放、倍速不变调；默认按章节响度归一，人声增强按需开启。';
+        offlineNote.textContent = '整章连续播放、倍速不变调；默认按章节响度归一与行/词双层高亮，人声增强与估算词高亮按需开启。';
 
         const chapInput = document.createElement('input');
         chapInput.type = 'file';

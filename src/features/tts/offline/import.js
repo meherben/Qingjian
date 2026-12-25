@@ -6,6 +6,7 @@
  */
 
 import { openZip } from '../../../core/zip.js';
+import { normalizeWords } from '../word-timing.js';
 import {
   getOfflineBook,
   putOfflineBook,
@@ -52,15 +53,19 @@ export function normalizeSentences(raw) {
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
     const a = Math.max(0, Math.round(startMs));
     const b = Math.max(a + 1, Math.round(endMs));
-    out.push({
+    const text = String(s.text == null ? '' : s.text);
+    const sentence = {
       index: out.length,
       block: Number(s.block) || 0,
       start: Number(s.start) || 0,
       end: Number(s.end) || 0,
       startMs: a,
       endMs: b,
-      text: String(s.text == null ? '' : s.text),
-    });
+      text,
+    };
+    const words = normalizeWords(s.words, sentence);
+    if (words.length) sentence.words = words;
+    out.push(sentence);
   }
   out.sort((x, y) => x.startMs - y.startMs);
   for (let i = 0; i < out.length; i++) out[i].index = i;
@@ -229,6 +234,7 @@ export async function importZipFile(file, target, { allowMismatch = false } = {}
       const blob = new Blob([bytes], { type: audioMime(audioName) });
       const durationMs = Number(ts.durationMs) || ch.durationMs || sentences[sentences.length - 1].endMs;
       const title = String(ch.title || ts.title || ('第 ' + (idx + 1) + ' 章'));
+      const hasWords = sentences.some((s) => Array.isArray(s.words) && s.words.length > 0);
       records.push({
         id: offlineChapterKey(target.bookId, idx),
         bookId: target.bookId,
@@ -242,7 +248,8 @@ export async function importZipFile(file, target, { allowMismatch = false } = {}
         blob,
         timestamps: {
           format: 'qingjian-audiobook-chapter',
-          version: 1,
+          version: Number(ts.version) || 1,
+          wordTiming: ts.wordTiming || (hasWords ? 'provider' : 'none'),
           chapterIndex: idx,
           title,
           audio: audioName,
@@ -342,6 +349,7 @@ export async function importChapterFiles(files, target, { allowMismatch = false 
       const blob = new Blob([bytesBuf], { type: audioMime(audioFile.name) });
       const durationMs = Number(json.durationMs) || sentences[sentences.length - 1].endMs;
       const title = String((json.chapter && json.chapter.title) || json.title || ('第 ' + (idx + 1) + ' 章'));
+      const hasWords = sentences.some((s) => Array.isArray(s.words) && s.words.length > 0);
       records.push({
         id: offlineChapterKey(target.bookId, idx),
         bookId: target.bookId,
@@ -355,7 +363,8 @@ export async function importChapterFiles(files, target, { allowMismatch = false 
         blob,
         timestamps: {
           format: 'qingjian-audiobook-chapter',
-          version: 1,
+          version: Number(json.version) || 1,
+          wordTiming: json.wordTiming || (hasWords ? 'provider' : 'none'),
           chapterIndex: idx,
           title,
           audio: audioFile.name,

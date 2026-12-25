@@ -218,7 +218,7 @@ export function renderDialog(container, vm) {
   outputGroup.appendChild(node(
     'div',
     'ae-note',
-    'ZIP 结构：book.json + audio/NNN-章节名.mp3 + timestamps/NNN-章节名.json（逐句 startMs / endMs 连续对齐 MP3）',
+    'ZIP 结构：book.json + audio/NNN-章节名.mp3 + timestamps/NNN-章节名.json（逐句与逐词 startMs / endMs 连续对齐 MP3）',
   ));
   root.appendChild(outputGroup);
 

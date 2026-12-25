@@ -29,6 +29,7 @@ import { loadTtsPos, saveTtsPos, clearTtsPos } from '../../platform/db.js';
 import { getOfflineChapter } from './offline/store.js';
 import { buildOfflineQueue } from './offline/queue.js';
 import { OfflineAudioEngine } from './offline/engine.js';
+import { wordIndexAt } from './word-timing.js';
 
 const SLEEP_CHOICES = [0, 5, 10, 15, 30, 60, 90];
 
@@ -68,8 +69,11 @@ export const ttsFeature = {
     /** @type {any} */
     let offlineCv = null;
     let offlineTick = 0;
+    let offlineRaf = 0;
     let offlinePlaySeq = 0;
     let lastMediaPosAt = 0;
+    /** 当前已画的离线词高亮：键为「句序号:词序号」，用于避免每帧重复注册 Range */
+    let offlineWordState = { key: '', idx: -1, item: null, cv: null };
 
     let chapterIndex = 0;
     /** @type {Array<{block:number,start:number,end:number,text:string}>} */
@@ -193,6 +197,7 @@ export const ttsFeature = {
     const clearHighlights = () => {
       ctx.highlights.clear(CHANNELS.SENTENCE);
       ctx.highlights.clear(CHANNELS.WORD);
+      offlineWordState = { key: '', idx: -1, item: null, cv: null };
     };
 
     // ── 睡眠定时 ────────────────────────────────────────
@@ -532,8 +537,45 @@ export const ttsFeature = {
     const offlineStatusText = () => '离线音频 · 第 ' + (chapterIndex + 1) + ' 章 · '
       + Math.min(cursor + 1, Math.max(1, queue.length)) + '/' + queue.length + ' 句';
 
+    const offlineEstimateOn = () => ctx.settings.get().ttsOfflineEstimateWords !== false;
+
     const stopOfflineTick = () => {
       if (offlineTick) { clearInterval(offlineTick); offlineTick = 0; }
+      if (offlineRaf && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(offlineRaf); } catch { /* noop */ }
+        offlineRaf = 0;
+      }
+    };
+
+    const resetOfflineWord = () => {
+      offlineWordState = { key: '', idx: -1, item: null, cv: null };
+      ctx.highlights.clear(CHANNELS.WORD);
+    };
+
+    /** 按当前章节毫秒更新词高亮；同一句内只在词变化时注册 Range */
+    const applyOfflineWord = (cv, item, ms) => {
+      if (!cv || !item || item.unaligned) {
+        if (offlineWordState.key) resetOfflineWord();
+        return;
+      }
+      const allow = item.wordSource !== 'estimated' || offlineEstimateOn();
+      const words = Array.isArray(item.words) ? item.words : [];
+      if (!allow || !words.length) {
+        if (offlineWordState.key) resetOfflineWord();
+        return;
+      }
+      const wi = wordIndexAt(words, ms);
+      const key = cursor + ':' + wi;
+      if (offlineWordState.key === key && offlineWordState.item === item && offlineWordState.cv === cv) return;
+      offlineWordState = { key, idx: wi, item, cv };
+      if (wi < 0) {
+        ctx.highlights.clear(CHANNELS.WORD);
+        return;
+      }
+      const w = words[wi];
+      const range = cv.rangeAt(item.block, item.start + w.offset, w.length);
+      if (range) ctx.highlights.set(CHANNELS.WORD, [range]);
+      else ctx.highlights.clear(CHANNELS.WORD);
     };
 
     const findOfflineSentence = (ms) => {
@@ -568,18 +610,34 @@ export const ttsFeature = {
       const ms = offlineEngine.currentTimeMs();
       if (!Number.isFinite(ms)) return;
       const idx = findOfflineSentence(ms);
-      if (idx >= 0 && idx < queue.length && idx !== cursor) {
-        cursor = idx;
-        if (offlineCv) highlightSentence(offlineCv, queue[cursor]);
-        setStatus(offlineStatusText());
-        queueSave();
+      if (idx >= 0 && idx < queue.length) {
+        if (idx !== cursor) {
+          cursor = idx;
+          if (offlineCv) highlightSentence(offlineCv, queue[cursor]);
+          setStatus(offlineStatusText());
+          queueSave();
+        }
+        applyOfflineWord(offlineCv, queue[cursor], ms);
       }
       updateOfflineMediaPosition(ms, false);
     };
 
     const startOfflineTick = () => {
       stopOfflineTick();
-      offlineTick = setInterval(offlineTickStep, 80);
+      if (typeof requestAnimationFrame === 'function') {
+        // 页面可见时按帧推进逐词高亮；标签页隐藏后浏览器自动暂停 rAF，
+        // 音频继续播放，切回前台由 visibilitychange 重启并立即对齐。
+        const frame = () => {
+          offlineRaf = 0;
+          if (!running || paused || !offlineMode()) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          offlineTickStep();
+          if (running && !paused && offlineMode()) offlineRaf = requestAnimationFrame(frame);
+        };
+        offlineRaf = requestAnimationFrame(frame);
+      } else {
+        offlineTick = setInterval(offlineTickStep, 60);
+      }
     };
 
     const offlineSeekTo = (target) => {
@@ -590,6 +648,8 @@ export const ttsFeature = {
       const ms = offlineEngine.seekMsFor(chapterIndex, item.startMs);
       offlineEngine.seekToMs(ms);
       updateOfflineMediaPosition(ms, true);
+      resetOfflineWord();
+      applyOfflineWord(offlineCv, item, ms);
       setStatus(paused ? '已暂停' : offlineStatusText());
       queueSave();
       syncBar();
@@ -606,6 +666,7 @@ export const ttsFeature = {
       const item = queue[cursor];
       if (!item) { handleOfflineChapterEnd(id); return; }
       highlightSentence(cv, item);
+      resetOfflineWord();
       setStatus('离线音频 · 正在准备…');
       queueSave();
       try {
@@ -671,6 +732,7 @@ export const ttsFeature = {
     const handleOfflineChapterEnd = async (id) => {
       if (id !== runId) return;
       stopOfflineTick();
+      resetOfflineWord();
       if (stopAtChapterEnd) {
         stopAtChapterEnd = false;
         if (sleepSel) sleepSel.value = '0';
@@ -971,11 +1033,17 @@ export const ttsFeature = {
       paused = !paused;
       if (offlineMode()) {
         if (offlineEngine) {
-          if (paused) offlineEngine.pause();
-          else offlineEngine.resume();
+          if (paused) {
+            offlineEngine.pause();
+            stopOfflineTick();
+            resetOfflineWord();
+          } else {
+            offlineEngine.resume();
+            startOfflineTick();
+            offlineTickStep();
+          }
         }
         setStatus(paused ? '已暂停' : offlineStatusText());
-        if (!paused) offlineTickStep();
       } else {
         if (currentHandle) {
           if (paused) currentHandle.pause();
@@ -1042,6 +1110,10 @@ export const ttsFeature = {
         }
         if ('ttsVolume' in patch) offlineEngine.setVolume(Number(ctx.settings.get().ttsVolume) || 1);
         if ('ttsOfflineEnhance' in patch) offlineEngine.setEnhance(offlineEnhanceOn());
+      }
+      if ('ttsOfflineEstimateWords' in patch && running && offlineMode()) {
+        resetOfflineWord();
+        if (!paused) offlineTickStep();
       }
     }));
 
@@ -1145,7 +1217,10 @@ export const ttsFeature = {
     const flushAll = () => { flushSave(); saveReadingPos(); };
     d.listen(document, 'visibilitychange', () => {
       if (document.visibilityState === 'hidden' && running) flushAll();
-      else if (document.visibilityState === 'visible' && running && offlineMode()) offlineTickStep();
+      else if (document.visibilityState === 'visible' && running && offlineMode()) {
+        startOfflineTick();
+        offlineTickStep();
+      }
     });
     d.listen(window, 'pagehide', () => { if (running) flushAll(); });
 

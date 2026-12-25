@@ -39,7 +39,8 @@ export function chapterBaseName(index, title) {
 export function buildChapterJson(record) {
   return {
     format: 'qingjian-audiobook-chapter',
-    version: 1,
+    version: 2,
+    wordTiming: record.wordTiming || 'none',
     chapterIndex: record.chapterIndex,
     title: record.title,
     audio: record.audioName,
@@ -53,9 +54,11 @@ export function buildChapterJson(record) {
 export function buildBookJson({ book, config, providerLabel, chapters, warnings, exportedAt }) {
   const meta = (book && book.meta) || {};
   const totalDurationMs = chapters.reduce((sum, ch) => sum + (Number(ch.durationMs) || 0), 0);
+  const wordTiming = chapters.some((ch) => ch && ch.wordTiming === 'provider') ? 'provider' : 'none';
   return {
     format: 'qingjian-audiobook',
-    version: 1,
+    version: 2,
+    wordTiming,
     exporter: 'Qingjian',
     exportedAt,
     book: {

@@ -25,6 +25,7 @@ import {
   saveTask,
 } from './task-store.js';
 import { EXPORT_FORMAT_VERSION, EXPORT_PROVIDERS, providerFullLabel } from './config.js';
+import { wordsFromBoundaries, normalizeWords } from '../word-timing.js';
 
 /** 单句最多尝试 6 次（首次 + 5 次重试），仍失败则停止任务而不跳过 */
 export const MAX_ATTEMPTS = 6;
@@ -127,7 +128,10 @@ async function loadResumeChunks(bookId, chapterIndex, queue) {
   for (const chunk of all) {
     if (chunk.chapterIndex !== chapterIndex) continue;
     const item = queue[chunk.sentenceIndex];
-    if (item && chunk.meta && chunk.meta.text === item.text) map.set(chunk.sentenceIndex, chunk);
+    if (item && chunk.meta && chunk.meta.text === item.text
+      && chunk.meta.formatVersion === EXPORT_FORMAT_VERSION) {
+      map.set(chunk.sentenceIndex, chunk);
+    }
   }
   return map;
 }
@@ -173,11 +177,13 @@ async function runChapterWorkers({
         if (control.cancelled) return 'stopped';
         if (!res || !res.blob || !res.blob.size) throw new Error('朗读服务返回空音频');
         const durationMs = await mp3DurationMs(res.blob);
+        const words = wordsFromBoundaries(res.boundaries, item.text, durationMs);
         const record = {
           id: bookId + ':' + chapterIndex + ':' + sentenceIndex,
           bookId,
           chapterIndex,
           sentenceIndex,
+          version: EXPORT_FORMAT_VERSION,
           meta: {
             index: sentenceIndex,
             block: item.block,
@@ -185,6 +191,9 @@ async function runChapterWorkers({
             end: item.end,
             text: item.text,
             durationMs,
+            formatVersion: EXPORT_FORMAT_VERSION,
+            wordTiming: words.length ? 'provider' : 'none',
+            words,
           },
           blob: res.blob,
         };
@@ -259,18 +268,30 @@ async function assembleChapter({ bookId, chapterIndex, title, chunksMap }) {
   const ordered = [...chunksMap.values()].sort((a, b) => a.sentenceIndex - b.sentenceIndex);
   const blob = await concatMp3(ordered.map((c) => c.blob));
   let cursorMs = 0;
+  let anyWords = false;
   const sentences = ordered.map((chunk, index) => {
     const durationMs = Math.max(1, Math.round(Number(chunk.meta && chunk.meta.durationMs) || 0));
+    const sentenceStart = cursorMs;
+    const sentenceEnd = cursorMs + durationMs;
+    const text = String(chunk.meta && chunk.meta.text != null ? chunk.meta.text : '');
+    const shifted = (Array.isArray(chunk.meta && chunk.meta.words) ? chunk.meta.words : []).map((w) => ({
+      ...w,
+      startMs: sentenceStart + (Number(w.startMs) || 0),
+      endMs: sentenceStart + (Number(w.endMs) || 0),
+    }));
+    const words = normalizeWords(shifted, { startMs: sentenceStart, endMs: sentenceEnd, text });
+    if (words.length) anyWords = true;
     const sentence = {
       index,
       block: chunk.meta.block,
       start: chunk.meta.start,
       end: chunk.meta.end,
-      startMs: cursorMs,
-      endMs: cursorMs + durationMs,
-      text: chunk.meta.text,
+      startMs: sentenceStart,
+      endMs: sentenceEnd,
+      text,
+      words,
     };
-    cursorMs += durationMs;
+    cursorMs = sentenceEnd;
     return sentence;
   });
   const baseName = chapterBaseName(chapterIndex, title);
@@ -283,6 +304,7 @@ async function assembleChapter({ bookId, chapterIndex, title, chunksMap }) {
     timestampsName: 'timestamps/' + baseName + '.json',
     durationMs: cursorMs,
     sentenceCount: sentences.length,
+    wordTiming: anyWords ? 'provider' : 'none',
     sentences,
     blob,
     version: EXPORT_FORMAT_VERSION,

@@ -103,6 +103,8 @@ export const DEFAULT_SETTINGS = {
   ttsPitch: 0,
   /** 离线音频：响度归一后可选的人声增强（高通 + 轻压缩 + 限幅） */
   ttsOfflineEnhance: false,
+  // 没有词级时间戳的离线包（旧版或非 Edge 导出）是否用估算词时间轴做逐词高亮
+  ttsOfflineEstimateWords: true,
   /** 火山引擎（豆包语音） */
   ttsVolcApiKey: '',
   /** 腾讯云语音合成（TC3-HMAC-SHA256） */
