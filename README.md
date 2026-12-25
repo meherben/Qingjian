@@ -68,6 +68,7 @@ src/
       export/       整本音频导出（转音频抽屉、逐句合成、章节合并、ZIP 打包）
       index.js        播放循环、起点、断点、定时、失败处理
       queue.js        章节 → 句子队列（偏移与正文同基准）
+      silence.js      纯标点/符号句的静音占位 MP3（24kHz / 16kHz 帧）
       cache.js        音频缓存（字节预算 + LRU）
       providers/      edge / volcengine / tencent / aliyun 四个提供方 + 注册表
       secgec.js       Edge 握手令牌
@@ -127,7 +128,7 @@ CSS Custom Highlight API，注册 Range 而不插入节点。
 | 腾讯云 | `POST https://tts.tencentcloudapi.com`（TextToVoice） | SecretId、SecretKey（Region 默认 `ap-guangzhou`） | 扩展页本地用 Web Crypto 做 TC3-HMAC-SHA256 签名 |
 | 阿里云 | `GET {endpoint}/stream/v1/tts`（NLS RESTful） | AppKey，并填 Token 或 AccessKey | 有 AccessKey 时自动调用 CreateToken 换取 Token 并缓存到过期前 |
 
-云服务初始化失败或合成失败时提示用户，失败句重试一次，仍失败就跳过该句——不做静默降级，避免"看起来在读、其实没声音"。
+云服务初始化失败或合成失败时提示用户，失败句重试一次，仍失败就停在当前句并报错，不跳过句子——不做静默降级，避免"看起来在读、其实没声音"。纯标点、符号、装饰线等不可朗读文本由 `silence.js` 生成短静音占位，既不报错也不丢句。
 当前句和当前词都用高亮画，**朗读过程中不改动正文 DOM**；云端提供方没有词边界元数据时只保留整句高亮。
 所有凭据只保存在本机 IndexedDB，发送目标仅限用户选择的语音服务。
 
@@ -139,7 +140,7 @@ CSS Custom Highlight API，注册 Range 而不插入节点。
 | 断点续读 | 独立 `tts` store，按书写入 `(章节, 块, 块内偏移, 句文本)`，逐句节流 1.2s 落盘，停止/暂停/隐藏页面时立即落盘；恢复时四级匹配兜底 |
 | 进度同步 | 暂停 / 停止朗读时额外发 `progress:capture`，把"正在念的那一句"写成阅读进度锚点——朗读只在本句滚出视口时才滚动，视口顶部比当前句靠前几十行，用视口顶部记会让重开的书落在句子之前；用户自己翻章掐掉的朗读不写，滚动本身已经在记新位置 |
 | 睡眠定时 | `sleepUntil` 时间戳 + 1s 心跳，到点 `stop()` 并提示；剩余时间显示为状态行上的 `m:ss` 小片 |
-| 失败处理 | 连接/合成失败重试一次；仍失败就跳过该句并提示，不中断整段朗读 |
+| 失败处理 | 连接/合成失败重试一次；仍失败就停在当前句并提示，用户可重新播放重试，不跳过该句 |
 | 分句 + 跳过脚注 | `sanitize.js` 给脚注/注释打 `data-skip-read`，`ChapterView.readableSegments()` 按文本节点断开片段，**偏移始终以块原文为基准**，所以高亮不会错位 |
 | 操作 | 上一段 / 后退一句 / 播放暂停 / 下一句 / 下一段 / 停止 / 语速 0.5–1.6x；音量 0.2–2.0x、音高 -12~+12 半音（按各提供方支持的精度映射） |
 | 媒体控制 | 接入浏览器 Media Session（系统媒体键 / 锁屏控制），同步书名、作者、章节元数据 |
@@ -207,13 +208,15 @@ Worker 与主线程共用 `core/search.js` 的 `compileSearch/findMatches`，保
 
 阅读页顶栏「转音频」打开右侧抽屉，可按整本 / 当前章 / 自选章节导出 MP3 与逐句时间戳 JSON，最终打包为 ZIP：`book.json` + `audio/NNN-章节名.mp3` + `timestamps/NNN-章节名.json`。支持 Edge-TTS、腾讯云语音与阿里云语音，导出面板支持测试音色、进度展示、暂停继续、取消清理与断点续传。
 
+导出采用**严格模式，禁止跳过任何句子**：单句失败最多重试 6 次（含连接/超时/空音频时重建 Edge 连接），仍失败则停止任务并保留已合成分片，点击「继续」从失败句重试；章节加载失败同样停止，不丢弃章节；纯标点/符号句生成静音占位并计入时间戳；空章节按零句成品保存。任务记录带 `version: 2`，旧版可能缺失句子的导出进度会被自动清理并重新转换。
+
 | 模块 | 职责 |
 |---|---|
 | `audio-export.js` | 功能注册：顶栏按钮与右侧抽屉装配 |
 | `controller.js` | 面板状态、任务生命周期、暂停/继续/取消与测试音色 |
 | `dialog.js` | 抽屉 DOM 视图与进度/测试状态同步 |
 | `config.js` | 服务商清单、凭证检查、音色与语速选项、配置比对 |
-| `job.js` | 逐章逐句合成、并发与重试、章节合并、ZIP 打包 |
+| `job.js` | 逐章逐句合成、并发与重试、失败即停不跳过、章节合并、ZIP 打包 |
 | `mp3.js` / `zip.js` | MP3 时长解析与拼接；store 方式 ZIP 打包 |
 | `archive.js` / `task-store.js` | 文件名清洗与 JSON 生成；IndexedDB 任务与分片读写 |
 

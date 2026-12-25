@@ -6,6 +6,7 @@
  * 这样换云服务不需要重写播放链路。
  */
 import { cacheKey, ttsExtras } from '../cache.js';
+import { isSpeakableText, estimateSilenceMs, silentMp3 } from '../silence.js';
 
 const FADE_IN = 0.012;
 const FADE_OUT = 0.035;
@@ -51,6 +52,15 @@ export class HttpTtsProvider {
     if (hit) return hit;
 
     const task = (async () => {
+      // 纯标点、符号、装饰线等没有可朗读字形：各服务都会返回空音频，
+      // 这里直接生成一段静音占位，既不报错也不丢句（导出与实时朗读共用）。
+      if (!isSpeakableText(text)) {
+        return {
+          blob: silentMp3(estimateSilenceMs(text), this.id === 'edge' ? 24000 : 16000),
+          boundaries: [],
+        };
+      }
+
       if (this.store) {
         const cached = await this.store.get(key, text).catch(() => null);
         if (cached && cached.blob && cached.blob.size > 0) return cached;

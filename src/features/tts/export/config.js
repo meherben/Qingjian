@@ -21,6 +21,8 @@ export const PROVIDER_HINTS = Object.freeze({
 
 export const TEST_TEXT = '你好，这是青简整本音频导出测试。';
 export const IDLE_TEST_TEXT = '用当前凭据和当前音色合成一句测试文本';
+/** 导出任务/章节记录格式版本；旧版本数据缺少该字段，不会被当成已完成章节复用 */
+export const EXPORT_FORMAT_VERSION = 2;
 
 const STANDARD_RATES = [-0.5, -0.4, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
 

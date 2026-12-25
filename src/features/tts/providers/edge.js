@@ -117,6 +117,30 @@ export class EdgeProvider extends HttpTtsProvider {
     await this._sendConfig();
   }
 
+  /**
+   * 主动断开并重建 WebSocket 连接。
+   * 空音频、连接被服务端断开或超时后由导出/朗读重试逻辑调用。
+   */
+  async reconnect() {
+    const ws = this.ws;
+    this.ws = null;
+    this.configSent = false;
+    this.connecting = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try { ws.close(); } catch { /* noop */ }
+    }
+    for (const req of this.pending.values()) {
+      clearTimeout(req.timer);
+      try { req.reject(new Error('朗读连接已重置')); } catch { /* noop */ }
+    }
+    this.pending.clear();
+    await this.connect();
+  }
+
   async _sendConfig() {
     if (this.configSent || !this.ws) return;
     const payload = 'X-Timestamp:' + stamp() + '\r\n'

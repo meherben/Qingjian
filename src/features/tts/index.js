@@ -15,7 +15,7 @@
  *   起点     getSelection → 章节视图 → 队列下标
  *   断点     progress 之外单独存一张表，按书写入，节流 1.2s
  *   定时     sleepUntil + 1s 心跳，到点 stop
- *   失败     连接/合成失败重试一次；仍失败就跳过该句并提示，不拖垮整段
+ *   失败     连接/合成失败重试一次；仍失败就停在当前句并提示，不跳过
  *   分句     队列由 queue.js 生成，跳过脚注/注释
  *   操作     上一段 / 后退一句 / 播放暂停 / 下一句 / 下一段 / 语速
  *   缓存     交给 ctx.ttsCache（IndexedDB + LRU），这里只负责转交
@@ -452,14 +452,15 @@ export const ttsFeature = {
     };
 
     /**
-     * 念一句。失败重试一次（多半是连接抖动），仍失败就跳过这一句，
-     * 不因为一个坏句子让整段朗读停摆。
+     * 念一句。失败重试一次（多半是连接抖动），仍失败就停止朗读，
+     * 停在这一句等待用户重试，不跳过任何句子。
      * @param {any} item
      * @param {any} cv
      * @param {number} id
-     * @returns {Promise<true|false|'fatal'>} fatal 表示语音服务整体不可用
+     * @returns {Promise<true|false|'fatal'|'failed'>} fatal 表示语音服务整体不可用，failed 表示本句失败需停止
      */
     const speakItem = async (item, cv, id) => {
+      let lastMsg = '';
       for (let attempt = 0; attempt < 2; attempt++) {
         if (id !== runId) return false;
 
@@ -503,7 +504,8 @@ export const ttsFeature = {
           if (id !== runId) return false;
           currentHandle = null;
           console.warn('[reader] 朗读中断', err);
-          // 鉴权/开通/参数这类致命错误重试和逐句跳过都没有意义，
+          lastMsg = String((err && err.message) || err || '未知错误');
+          // 鉴权/开通/参数这类致命错误重试和继续下一句都没有意义，
           // 否则整章每一句都会再撞一次 401，日志刷屏。
           if (err && err.fatal) {
             const label = currentProviderDef().fullLabel || currentProviderDef().label;
@@ -514,8 +516,9 @@ export const ttsFeature = {
           }
         }
       }
-      setStatus('这一句朗读失败，已跳过');
-      return false;
+      setStatus('这一句朗读失败，已停止');
+      if (lastMsg) ctx.ui.toast('朗读失败：' + lastMsg.slice(0, 200));
+      return 'failed';
     };
 
     /**
@@ -540,6 +543,7 @@ export const ttsFeature = {
         const result = await speakItem(item, cv, id);
         if (id !== runId) return;
         if (result === 'fatal') { stop((currentProviderDef().fullLabel || currentProviderDef().label) + ' 朗读服务不可用'); return; }
+        if (result === 'failed') { stop('这一句朗读失败，已停止'); return; }
 
         if (pendingSeek !== null) {
           cursor = pendingSeek;

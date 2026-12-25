@@ -330,7 +330,6 @@ export function syncProgress(refs, view, progress) {
       meta.push('第 ' + Math.max(0, progress.sentenceDone || 0) + ' / ' + progress.sentenceTotal + ' 句');
     }
     meta.push('已用时 ' + fmtElapsed(elapsed));
-    if (progress.skipped) meta.push('已跳过 ' + progress.skipped + ' 句');
     refs.progressMeta.textContent = meta.join(' · ');
     refs.progressDetail.textContent = progress.detail || '';
   }

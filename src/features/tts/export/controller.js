@@ -10,6 +10,7 @@ import {
   saveTask,
 } from './task-store.js';
 import {
+  EXPORT_FORMAT_VERSION,
   EXPORT_PROVIDERS,
   TEST_TEXT,
   configKey,
@@ -47,7 +48,6 @@ function emptyProgress() {
     sentenceTotal: 0,
     elapsedMs: 0,
     updatedAt: 0,
-    skipped: 0,
   };
 }
 
@@ -309,12 +309,13 @@ export function createExportController(ctx) {
     }
 
     let task = state.task;
-    if (!task || configKey(task.config) !== configKey(config)) {
+    if (!task || task.version !== EXPORT_FORMAT_VERSION || configKey(task.config) !== configKey(config)) {
       await deleteTaskData(bookId).catch(() => {});
       task = {
         bookId,
         createdAt: Date.now(),
         updatedAt: Date.now(),
+        version: EXPORT_FORMAT_VERSION,
         status: 'running',
         config,
         errors: [],
@@ -476,6 +477,13 @@ export function createExportController(ctx) {
       try {
         const old = await getTask(bookId);
         if (!old) return;
+        // 旧格式任务可能包含被跳过的缺失句子，清理后重新开始
+        if (old.version !== EXPORT_FORMAT_VERSION) {
+          await deleteTaskData(bookId).catch(() => {});
+          state.task = null;
+          state.doneChapters = 0;
+          return;
+        }
         state.task = old;
         state.doneChapters = Number(old.doneChapters) || 0;
         if (old.status === 'done' || !state.doneChapters) {

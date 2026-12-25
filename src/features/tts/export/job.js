@@ -1,6 +1,8 @@
 /**
- * 整本音频导出执行引擎。
+ * 整本音频导出执行引擎（严格模式：任何一句失败都不跳过）。
  * 按章节逐句合成 → 单句即写分片 → 章节完成合并 MP3 与时间戳 → 最后生成 JSON 与 ZIP。
+ * 单句或章节失败时停止任务并保留已合成分片，点击继续即可从失败处重试。
+ * 纯标点/符号句由 provider 基类生成静音占位，不会走到失败分支。
  * UI 交互不在这里处理，只通过 hooks 回报进度、日志和下载动作。
  */
 import { buildQueue } from '../queue.js';
@@ -22,11 +24,11 @@ import {
   saveChunk,
   saveTask,
 } from './task-store.js';
-import { EXPORT_PROVIDERS, providerFullLabel } from './config.js';
+import { EXPORT_FORMAT_VERSION, EXPORT_PROVIDERS, providerFullLabel } from './config.js';
 
-/** 单句最多尝试 4 次（首次 + 3 次重试） */
-export const MAX_ATTEMPTS = 4;
-const RETRY_DELAYS = [500, 1000, 1500];
+/** 单句最多尝试 6 次（首次 + 5 次重试），仍失败则停止任务而不跳过 */
+export const MAX_ATTEMPTS = 6;
+const RETRY_DELAYS = [500, 1000, 2000, 3000, 5000];
 const SAVE_EVERY_CHUNKS = 5;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,6 +36,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function errorText(err) {
   if (err && err.message) return String(err.message);
   return String(err || '未知错误');
+}
+
+function shouldReconnect(message) {
+  return /空音频|连接|断开|超时|网络|fetch|failed|timeout|closed|reset|403|429|5\d\d/i.test(String(message || ''));
 }
 
 function normalizeChapterIndexes(list, count) {
@@ -65,7 +71,6 @@ function createTracker({ book, chapterIdxs, chapterMap, emit, startedAt }) {
     pos: 0,
     done: 0,
     total: 0,
-    skipped: 0,
     setChapter(idx, pos) {
       this.chapterIndex = idx;
       this.title = getChapterTitle(book, idx);
@@ -78,9 +83,6 @@ function createTracker({ book, chapterIdxs, chapterMap, emit, startedAt }) {
     },
     setDone(done) {
       this.done = Math.max(0, Math.min(this.total, Number(done) || 0));
-    },
-    skip(count = 1) {
-      this.skipped += count;
     },
     report(phase, detail = '') {
       const doneChapters = chapterIdxs.filter((i) => chapterMap.has(i)).length;
@@ -99,7 +101,6 @@ function createTracker({ book, chapterIdxs, chapterMap, emit, startedAt }) {
         sentenceDone: this.done,
         sentenceTotal: this.total,
         elapsedMs: Date.now() - startedAt,
-        skipped: this.skipped,
       });
     },
   };
@@ -133,7 +134,8 @@ async function loadResumeChunks(bookId, chapterIndex, queue) {
 
 /**
  * 并行处理一章内的所有未完成句子。
- * 返回 fatal 错误（鉴权、权限等），普通单句错误重试后跳过。
+ * 任何一句在重试耗尽后仍失败，立即设置 fatalError 终止本章；
+ * 已合成的分片保留在 IndexedDB，续传时会跳过已完成句子并重试失败句。
  */
 async function runChapterWorkers({
   bookId,
@@ -143,7 +145,6 @@ async function runChapterWorkers({
   provider,
   opts,
   control,
-  task,
   tracker,
   concurrency,
   persist,
@@ -164,12 +165,13 @@ async function runChapterWorkers({
 
   const synthesizeOne = async (sentenceIndex, item) => {
     let lastErr = null;
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const label = '第 ' + (chapterIndex + 1) + ' 章第 ' + (sentenceIndex + 1) + ' 句';
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       if (control.paused || control.cancelled) return 'stopped';
       try {
         const res = await provider.synthesize(item.text, opts);
         if (control.cancelled) return 'stopped';
-        if (!res || !res.blob || !res.blob.size) throw new Error('语音服务返回空音频');
+        if (!res || !res.blob || !res.blob.size) throw new Error('朗读服务返回空音频');
         const durationMs = await mp3DurationMs(res.blob);
         const record = {
           id: bookId + ':' + chapterIndex + ':' + sentenceIndex,
@@ -192,29 +194,33 @@ async function runChapterWorkers({
       } catch (err) {
         lastErr = err;
         if (err && err.fatal) {
-          fatalError = err;
+          fatalError = new Error(label + '：' + errorText(err));
+          fatalError.fatal = true;
           return 'fatal';
         }
-        if (attempt < MAX_ATTEMPTS - 1) {
-          report('本句重试中…', errorText(err));
-          await sleep(RETRY_DELAYS[Math.min(attempt, RETRY_DELAYS.length - 1)]);
+        if (control.paused || control.cancelled) return 'stopped';
+        if (attempt < MAX_ATTEMPTS) {
+          const msg = errorText(err);
+          log(label + '合成失败，正在重试（' + attempt + '/' + MAX_ATTEMPTS + '）：' + msg);
+          report(
+            '本句重试中…',
+            label + '（第 ' + attempt + ' / ' + MAX_ATTEMPTS + ' 次失败）：' + msg,
+          );
+          if (shouldReconnect(msg) && typeof provider.reconnect === 'function') {
+            try { await provider.reconnect(); } catch { /* 下一次尝试会再次连接 */ }
+          }
+          await sleep(RETRY_DELAYS[Math.min(attempt - 1, RETRY_DELAYS.length - 1)]);
         }
       }
     }
     if (control.paused || control.cancelled) return 'stopped';
-
-    const message = '第 ' + (sentenceIndex + 1) + ' 句合成失败，已跳过：' + errorText(lastErr);
-    task.errors.push({
-      chapterIndex,
-      sentenceIndex,
-      kind: 'sentence',
-      message,
-      text: item.text,
-    });
-    tracker.skip();
-    log(message);
-    report('已跳过失败句', message);
-    return 'skipped';
+    if (!fatalError) {
+      fatalError = new Error(
+        label + '合成失败：' + errorText(lastErr)
+          + '（已停止并保留进度，点击「继续」重试）',
+      );
+    }
+    return 'fatal';
   };
 
   const worker = async () => {
@@ -233,7 +239,6 @@ async function runChapterWorkers({
         if (chunksMap.size - lastSavedCount >= SAVE_EVERY_CHUNKS) {
           lastSavedCount = chunksMap.size;
           await persist({
-            errors: task.errors,
             progress: {
               chapterIndex,
               sentenceDone: chunksMap.size,
@@ -280,6 +285,7 @@ async function assembleChapter({ bookId, chapterIndex, title, chunksMap }) {
     sentenceCount: sentences.length,
     sentences,
     blob,
+    version: EXPORT_FORMAT_VERSION,
     updatedAt: Date.now(),
   };
   await saveChapter(record);
@@ -329,13 +335,13 @@ async function packageArchive({ ctx, book, config, chapters, warnings, tracker, 
 }
 
 /**
- * 执行整本/多章导出任务。
+ * 执行整本/多章导出任务（严格模式：不跳过任何句子或章节）。
  * @param {object} params
  * @param {any} params.ctx 阅读器上下文（book / api / settings / view）
  * @param {any} params.task 任务对象（config / errors 等）
  * @param {{paused:boolean, cancelled:boolean}} params.control 暂停/取消控制标志
  * @param {{progress?:Function, log?:Function, download?:Function}} [params.hooks]
- * @returns {Promise<{status:'done'|'error'|'paused'|'cancelled', error?:string, zipName?:string, zipBlob?:Blob, chapters?:any[], skipped?:number}>}
+ * @returns {Promise<{status:'done'|'error'|'paused'|'cancelled', error?:string, zipName?:string, zipBlob?:Blob, chapters?:any[]}>}
  */
 export async function runExportJob({ ctx, task, control, hooks = {} }) {
   const bookId = ctx.book.id;
@@ -368,7 +374,9 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
     const concurrency = config.provider === 'edge' ? 1 : 2;
     const skipNotes = config.skipNotes !== false;
 
-    task.errors = Array.isArray(task.errors) ? task.errors : [];
+    // 新格式任务不再产生跳过告警；旧任务由控制器在初始化时清理
+    task.version = EXPORT_FORMAT_VERSION;
+    task.errors = [];
     log('正在初始化 ' + providerFullLabel(config.provider) + ' 语音服务…');
     emit({ phase: '正在初始化语音服务…', detail: '校验凭证与音色配置', percent: 0 });
 
@@ -376,12 +384,14 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
     await provider.init();
 
     const existing = await listChapters(bookId).catch(() => []);
+    // 只复用当前格式版本保存的章节，避免旧版带缺失句子的成品被误认为已完成
     const chapterMap = new Map(
       existing
+        .filter((record) => record.version === EXPORT_FORMAT_VERSION)
         .filter((record) => chapterIdxs.includes(record.chapterIndex))
         .map((record) => [record.chapterIndex, record]),
     );
-    await persist({ status: 'running', error: '', doneChapters: chapterMap.size });
+    await persist({ status: 'running', error: '', doneChapters: chapterMap.size, version: EXPORT_FORMAT_VERSION });
 
     const startedAt = Date.now();
     const tracker = createTracker({ book, chapterIdxs, chapterMap, emit, startedAt });
@@ -413,32 +423,29 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
         continue;
       }
 
-      // 该章尚未完成，之前的告警会随本章重跑重新产生；先移除过期记录，避免续传后 warnings 重复
-      if (task.errors.some((e) => e.chapterIndex === chapterIndex)) {
-        task.errors = task.errors.filter((e) => e.chapterIndex !== chapterIndex);
-        await persist({ errors: task.errors });
-      }
-
       let queue;
       try {
         queue = await loadChapterQueue(ctx, chapterIndex, skipNotes);
       } catch (err) {
-        const message = '第 ' + (chapterIndex + 1) + ' 章加载失败，已跳过：' + errorText(err);
+        const message = '第 ' + (chapterIndex + 1) + ' 章加载失败：' + errorText(err)
+          + '（已停止并保留进度）';
         log(message);
-        tracker.skip();
-        task.errors.push({ chapterIndex, kind: 'chapter', title, message });
-        await persist({ errors: task.errors });
-        tracker.report('章节加载失败，已跳过', message);
-        continue;
+        await persist({ status: 'error', error: message });
+        return { status: 'error', error: message };
       }
 
       if (!queue.length) {
-        const message = '第 ' + (chapterIndex + 1) + ' 章没有可朗读文本，已跳过';
-        log(message);
-        tracker.skip();
-        task.errors.push({ chapterIndex, kind: 'empty', title, message });
-        await persist({ errors: task.errors });
-        tracker.report('空章节，已跳过', message);
+        // 空章节（只有图片/分隔符）按零句成品保存，不算跳过，保持章节编号与目录完整
+        log('第 ' + (chapterIndex + 1) + ' 章没有可朗读文本，生成空章节记录');
+        tracker.setTotal(0);
+        const emptyRecord = await assembleChapter({ bookId, chapterIndex, title, chunksMap: new Map() });
+        chapterMap.set(chapterIndex, emptyRecord);
+        tracker.report('章节完成（空章节）', '第 ' + (pos + 1) + ' / ' + chapterIdxs.length + ' 章 · ' + title);
+        await persist({
+          status: 'running',
+          doneChapters: chapterMap.size,
+          progress: { chapterIndex, sentenceDone: 0, sentenceTotal: 0 },
+        });
         continue;
       }
 
@@ -465,7 +472,6 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
         provider,
         opts,
         control,
-        task,
         tracker,
         concurrency,
         persist,
@@ -475,9 +481,9 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
 
       if (control.cancelled) return { status: 'cancelled' };
       if (fatalError) {
-        const message = '转换已终止：' + errorText(fatalError);
-        log(message);
-        await persist({ status: 'error', error: message, errors: task.errors });
+        const message = errorText(fatalError);
+        log('导出已停止：' + message);
+        await persist({ status: 'error', error: message });
         return { status: 'error', error: message };
       }
       if (control.paused) {
@@ -488,16 +494,15 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
             sentenceDone: chunksMap.size,
             sentenceTotal: queue.length,
           },
-          errors: task.errors,
         });
         return { status: 'paused' };
       }
-      if (!chunksMap.size) {
-        const message = '第 ' + (chapterIndex + 1) + ' 章所有句子均合成失败，已跳过';
+      if (chunksMap.size !== queue.length) {
+        const message = '第 ' + (chapterIndex + 1) + ' 章仍有未完成句子（' + chunksMap.size + ' / ' + queue.length
+          + '），已停止并保留进度，点击「继续」重试';
         log(message);
-        await persist({ errors: task.errors });
-        tracker.report('章节全部失败，已跳过', message);
-        continue;
+        await persist({ status: 'error', error: message });
+        return { status: 'error', error: message };
       }
 
       tracker.report('正在合并章节 MP3…', '第 ' + (pos + 1) + ' / ' + chapterIdxs.length + ' 章 · ' + title);
@@ -517,7 +522,6 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
           sentenceDone: queue.length,
           sentenceTotal: queue.length,
         },
-        errors: task.errors,
       });
     }
 
@@ -541,7 +545,13 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
     if (!finalChapters.length) {
       const message = '没有成功导出的章节，请检查网络或语音服务配置。';
       log(message);
-      await persist({ status: 'error', error: message, errors: task.errors });
+      await persist({ status: 'error', error: message });
+      return { status: 'error', error: message };
+    }
+    if (finalChapters.length !== chapterIdxs.length) {
+      const message = '仍有章节未完成（' + finalChapters.length + ' / ' + chapterIdxs.length + '），已停止并保留进度';
+      log(message);
+      await persist({ status: 'error', error: message });
       return { status: 'error', error: message };
     }
 
@@ -550,7 +560,7 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
       book,
       config,
       chapters: finalChapters,
-      warnings: task.errors,
+      warnings: [],
       tracker,
       report,
       log,
@@ -567,7 +577,7 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
         sentenceDone: 0,
         sentenceTotal: 0,
       },
-      errors: task.errors,
+      errors: [],
     });
     const last = finalChapters[finalChapters.length - 1];
     emit({
@@ -581,19 +591,17 @@ export async function runExportJob({ ctx, task, control, hooks = {} }) {
       sentenceDone: 0,
       sentenceTotal: 0,
       elapsedMs: Date.now() - startedAt,
-      skipped: tracker.skipped,
     });
     return {
       status: 'done',
       zipBlob,
       zipName,
       chapters: finalChapters,
-      skipped: tracker.skipped,
     };
   } catch (err) {
     const message = errorText(err);
     log('转换失败：' + message);
-    await persist({ status: 'error', error: message, errors: task.errors || [] });
+    await persist({ status: 'error', error: message, errors: [] });
     return { status: 'error', error: message };
   } finally {
     if (provider) {
